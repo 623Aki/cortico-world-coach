@@ -1,0 +1,52 @@
+{
+  "name": "cortico-world-coach",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Cortico World: reads which League of Legends mode and queue is being played, from the client's own gameflow, and tells Coo what it is looking at",
+  "author": "Pal AI Lab",
+  "license": "AGPL-3.0-or-later",
+  "keywords": [
+    "cortico-world",
+    "cortico",
+    "league-of-legends",
+    "coach",
+    "lcu"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "main": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "cortico": {
+    "kind": "world",
+    "api": 6,
+    "displayName": "英雄联盟-场边助手",
+    "webUiClient": "dist/webui.js",
+    "describe": "describe.json"
+  },
+  "files": [
+    "src",
+    "dist",
+    "describe.json",
+    "README.md",
+    "合规边界.md",
+    "LICENSING.md",
+    "集成方案.md"
+  ],
+  "scripts": {
+    "build": "node scripts/build-webui.mjs",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "describe": "tsx vendor/cortico/scripts/extension-describe.ts .",
+    "check-api": "tsx scripts/check-contract.ts",
+    "verify": "npm run check-api && npm run typecheck && npm test && npm run describe"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.4",
+    "tsx": "^4.23.15",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.12"
+  }
+}

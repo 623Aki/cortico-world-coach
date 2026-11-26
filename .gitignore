@@ -1,0 +1,8 @@
+node_modules/
+vendor/
+*.log
+logs/
+.cache/
+.codegraph/
+.workbuddy/
+docs/

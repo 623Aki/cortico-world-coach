@@ -1,0 +1,21 @@
+{
+  // Standalone config: this package lives outside the Coopanion workspace, so it points at the
+  // framework through vendor/cortico (a junction to the pinned checkout) instead of a workspace link.
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "allowImportingTsExtensions": true,
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "types": ["node"],
+    "strict": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "forceConsistentCasingInFileNames": true,
+    "resolveJsonModule": true,
+    "noEmit": true,
+    "paths": { "cortico/*": ["./vendor/cortico/src/*"] }
+  },
+  "include": ["src/**/*.ts", "tests/**/*.ts"],
+  "exclude": ["node_modules", "vendor"]
+}
