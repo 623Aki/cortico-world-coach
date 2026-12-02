@@ -68,6 +68,21 @@ describe('parseChampSelect', () => {
     expect(facts.openPositions).toEqual(['TOP', 'BOTTOM', 'UTILITY']);
   });
 
+  it('knows when it is my turn to pick, from the incomplete pick action', () => {
+    const facts = parseChampSelect(classicSession(), BOOK)!;
+    // 夹具里本地格位 2 有一条未完成的 pick 动作，所以这一拍轮到我。
+    expect(facts.myTurn).toBe(true);
+
+    const done = classicSession();
+    done.actions[2] = [{ actorCellId: 2, championId: 238, type: 'pick', completed: true, isAllyAction: true }];
+    expect(parseChampSelect(done, BOOK)!.myTurn).toBe(false);
+
+    // 别人的回合不算「轮到我」，哪怕我这一格还是空的。
+    const otherTurn = classicSession();
+    otherTurn.actions[2] = [{ actorCellId: 3, championId: 0, type: 'pick', completed: false, isAllyAction: true }];
+    expect(parseChampSelect(otherTurn, BOOK)!.myTurn).toBe(false);
+  });
+
   it('marks the locked pick from the actions, not from the team list', () => {
     const facts = parseChampSelect(classicSession(), BOOK)!;
     const jungle = facts.self.find((p) => p.position === 'JUNGLE')!;

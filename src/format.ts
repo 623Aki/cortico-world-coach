@@ -69,3 +69,29 @@ export function sourceLine(sources: readonly SourceRef[]): string {
     .map((source) => `${source.url}（取数 ${stamp(source.fetchedAt)}${source.license ? `，${source.license}` : ''}）`)
     .join('；')}`;
 }
+
+/**
+ * 这一条是「锻造器（铁砧）」吗。
+ *
+ * 大乱斗的锻造器是能直接买的属性道具，越到后期买得越勤；把它当成一张「该选哪张」的牌来排序，
+ * 是在替一个根本不存在的决策排序，还会占掉一次播报窗口（`AR10`）。
+ *
+ * 三个入口都要认，因为来源不同、写法不同：
+ *   - 中文名：资料表里叫「属性锻造器」「铁砧」；
+ *   - api 名：日志里只给 `ARAM_Anvil...` 这类内部名；
+ *   - `ARAM_Stats` / `ARAM_StatsOnStats` / `ARAM_StatsOnStatsOnStats` 三张牌的效果就是
+ *     「获得 2 / 3 / 4 个属性锻造器」——选它等于选锻造器，同样不构成决策。
+ */
+export function isAnvilName(name: string): boolean {
+  return /锻造器|铁砧|anvil/i.test(name) || /^ARAM_Stats/i.test(name);
+}
+
+/** 效果说明里写着「获得 N 个属性锻造器」的也算：牌名看不出来，说明看得出来。 */
+export function isAnvilDesc(desc: string): boolean {
+  return /锻造器|铁砧|anvil/i.test(desc);
+}
+
+/** 名单里剔掉锻造器。全被剔光时返回空数组，调用方据此整条闭嘴。 */
+export function withoutAnvils(names: readonly string[]): string[] {
+  return names.filter((name) => !isAnvilName(name));
+}

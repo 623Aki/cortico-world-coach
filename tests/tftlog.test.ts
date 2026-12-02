@@ -13,6 +13,9 @@ const ACCEPTED = '[2026.11.26-14.08.06:501][819]TFT: [Standalone] TFTLobbySubsys
 const INGAME = '[2026.11.26-14.08.24:118][379]TFT: [Client] TFTLobbySubsystem_2147482174: Entering LobbyState[ETFTLobbyState::InGame]';
 const COMBAT = '[2026.11.26-14.23.47:622][684]TFT: [Client] TFTPerformanceSubsystem_2147482144: Scheduled phase garbage collection - Phase[ETFTPhaseType::CombatDeparture]';
 const CHOICES = '[2026.11.26-14.08.23:943][379]TFT: [Client] TFTAugmentPlayerSubsystem_2: Augment choice lifecycle Event[BeginGame] Initialized[1] ChoiceCount[3] ReceivedChoices[0]';
+// 2026-11-30 16:10 实测：一局打完的两个状态。之前没登记，状态页于是印成「大厅」。
+const END_OF_GAME_INTERSTITIAL = '[2026.11.30-08.10.40:198][615]TFT: [Standalone] TFTLobbySubsystem_2147482174: Entering LobbyState[ETFTLobbyState::EndOfGameInterstitial]';
+const END_OF_GAME_SUMMARY = '[2026.11.30-08.10.40:198][615]TFT: [Standalone] TFTLobbySubsystem_2147482174: Entering LobbyState[ETFTLobbyState::EndOfGameSummary]';
 const NOISE = '[2026.11.26-14.23.25:362][349]TFT: [Client] TFTCursorSubsystem_2147482210: Cursor style changed Style[ETFTCursorStyle::Drag]';
 
 const stamp = (lines: string[], mtimeMs = Date.now()) => reduceTftLog(lines.join('\n'), mtimeMs);
@@ -37,6 +40,9 @@ describe('reduceTftLog', () => {
 
     const waiting = stamp([QUEUE, MODE, MATCHMAKING, AFK]);
     expect(waiting.afkCheck).toBe(true);
+    // 确认框的时间是**那一行**的，不是日志最后一行：同一个框在下一拍不会变成「新的一次」。
+    expect(waiting.afkAt).toBe('2026-11-26T14:07:57.204Z');
+    expect(waiting.at).toBe(waiting.afkAt);
 
     const playing = stamp([QUEUE, MODE, MATCHMAKING, AFK, ACCEPTED, INGAME, COMBAT]);
     expect(playing.lobbyState).toBe('ingame');
@@ -54,6 +60,18 @@ describe('reduceTftLog', () => {
     expect(stamp([CHOICES]).choiceCount).toBe(3);
     expect(stamp(['[2026.11.26-14.00.00:000][  1]TFT: Augment choice lifecycle ChoiceCount[0]']).choiceCount).toBe(0);
     expect(stamp([NOISE]).choiceCount).toBeNull();
+  });
+
+  it('强化窗口记下它自己那一行的时间与事件名（窗口的同一性只认这个）', () => {
+    const facts = stamp([CHOICES]);
+    expect(facts.choiceAt).toBe('2026-11-26T14:08:23.943Z');
+    expect(facts.choiceEvent).toBe('BeginGame');
+
+    // 第二个窗口是另一行：时间变了，事件名与数量可以一模一样。
+    const second = '[2026.11.26-14.20.01:512][801]TFT: TFTAugmentPlayerSubsystem_2: Augment choice lifecycle Event[BeginGame] Initialized[1] ChoiceCount[3] ReceivedChoices[0]';
+    const later = stamp([CHOICES, second]);
+    expect(later.choiceAt).toBe('2026-11-26T14:20:01.512Z');
+    expect(later.choiceCount).toBe(3);
   });
 
   it('只有 Exiting 没有 Entering 时，用退出的那个状态兜底', () => {
@@ -88,7 +106,10 @@ describe('judgeTftFromLog', () => {
     queueId: null,
     queueName: '',
     afkCheck: false,
+    afkAt: null,
     choiceCount: null,
+    choiceAt: null,
+    choiceEvent: '',
     ageMs: 1000,
     ...over,
   });
@@ -115,6 +136,24 @@ describe('judgeTftFromLog', () => {
   it('排队中与大厅分开', () => {
     expect(judgeTftFromLog(facts({ lobbyState: 'matchmaking' }), { clientUp: true, lolInGame: false }).label).toBe('排队中');
     expect(judgeTftFromLog(facts({ lobbyState: 'frontend' }), { clientUp: true, lolInGame: false }).kind).toBe('lobby');
+  });
+
+  it('局末两个状态都认作「结算」，不再落回 unknown 说「还没出现状态切换」', () => {
+    for (const line of [END_OF_GAME_INTERSTITIAL, END_OF_GAME_SUMMARY]) {
+      expect(stamp([INGAME, line]).lobbyState).toBe('endofgame');
+      const state = judgeTftFromLog(facts({ lobbyState: 'endofgame' }), { clientUp: true, lolInGame: false });
+      // 不在局内是这一条的要点：`syncTftVoice` 靠它把「这一局结束了」判出来。
+      expect(state.kind).toBe('lobby');
+      expect(state.label).toBe('结算');
+      expect(state.why).toContain('结算');
+    }
+  });
+
+  it('离开局内会把阶段与强化窗口一起清掉，不留上一局的残值', () => {
+    const leaving = stamp([INGAME, COMBAT, CHOICES, END_OF_GAME_SUMMARY]);
+    expect(leaving.phase).toBe('');
+    expect(leaving.choiceCount).toBeNull();
+    expect(leaving.choiceAt).toBeNull();
   });
 
   it('日志很久没写时明说过期，而不是照抄旧状态', () => {

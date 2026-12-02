@@ -1,8 +1,8 @@
 /**
  * 选人阶段（LCU `/lol-champ-select/v1/session`）的事实：双方已选、已禁、位置、我方的可选英雄。
  *
- * 这一层只回答「现在场上有哪些英雄」，不回答「该选谁」：给结论要数据，而峡谷那一档目前没有可信的
- * 公开胜率源（M3.1 的口径）。
+ * 这一层只回答「现在场上有哪些英雄」，不回答「该选谁」：给结论要数据，胜率与禁用率在
+ * `sources/rift-rank.ts`（峡谷分路榜）与 `sources/aramhex.ts`（大乱斗英雄榜）里，两个口径不混用。
  *
  * 随机模式（大乱斗 / 海克斯）的「我方可选」有**两个并存的来源**，不是二选一：
  *   - 候选（subset）：这一轮系统给你挑的名单，在
@@ -64,6 +64,13 @@ export interface ChampSelectFacts {
   subset: Array<{ championId: number; name: string }>;
   /** 我这格现在拿到的英雄。 */
   myChampion: ChampSelectPlayer | null;
+  /**
+   * 现在是不是轮到我选（有未完成的 `pick` 动作指向本地格位）。
+   *
+   * 只有这一步值得再推一次键议：BP 开局那一条讲的是「这一路谁强、禁谁」，
+   * 轮到我时讲的是「按双方现在已出的阵容挑谁」。两个问题不同，句子里能用的东西也不同。
+   */
+  myTurn: boolean;
   /** 排位/匹配里还没定人的位置（`TOP` / `JUNGLE` …）。 */
   openPositions: string[];
   /** 哪一部分没取到，写在这一句里。 */
@@ -199,6 +206,12 @@ export function parseChampSelect(raw: unknown, book: ChampionBook | null, subset
   const isAram = session.benchEnabled === true || bench.length > 0 || subset.length > 0;
   const timer = obj(session.timer);
   const myChampion = self.find((player) => player.isLocal) ?? null;
+  // 「轮到我」看动作而不是看格子：`championId` 为 0 也可能是别人已经锁完、这一轮还没轮到我。
+  const myTurn =
+    localCellId !== null &&
+    actions.some(
+      (action) => action.type === 'pick' && !action.completed && action.actorCellId !== null && action.actorCellId === localCellId,
+    );
 
   const missing: string[] = [];
   if (!book) missing.push('英雄表没取到');
@@ -215,6 +228,7 @@ export function parseChampSelect(raw: unknown, book: ChampionBook | null, subset
     bench,
     subset,
     myChampion,
+    myTurn,
     openPositions: self.filter((player) => player.championId === null).map((player) => player.position),
     note: missing.length > 0 ? missing.join('；') : '双方与禁用都取到了',
   };

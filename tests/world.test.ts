@@ -6,7 +6,7 @@
  * client stops answering. The transport and the lockfile lookup are injected for that reason.
  */
 import { createCipheriv } from 'node:crypto';
-import { appendFileSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -18,11 +18,13 @@ import type { RunningProcesses } from '../src/game.ts';
 import { LcdClient } from '../src/lcd.ts';
 import { LcuError, type ClientCredentials } from '../src/lcu.ts';
 import { AramhexSource } from '../src/sources/aramhex.ts';
+import { RiftRankSource } from '../src/sources/rift-rank.ts';
 import { MetatftSource } from '../src/sources/metatft.ts';
 import { TftStaticSource } from '../src/sources/tft-static.ts';
 import { AugmentSource } from '../src/sources/augments.ts';
 import type { TftLogFacts } from '../src/tftlog.ts';
-import { CoachWorld, ADVICE_EVENT, AUGMENT_EVENT, GAMEOVER_EVENT, MOMENT_EVENT, PHASE_EVENT, READY_CHECK_ACCEPT_PATH, READY_CHECK_STATE_PATH } from '../src/world.ts';
+import type { TftEogSummary } from '../src/tfteog.ts';
+import { CoachWorld, ADVICE_EVENT, AUGMENT_EVENT, GAMEOVER_EVENT, MOMENT_EVENT, PHASE_EVENT, READY_CHECK_ACCEPT_PATH, READY_CHECK_STATE_PATH, RESULT_EVENT } from '../src/world.ts';
 import type { WorldHost } from 'cortico/core/types.ts';
 import type { WorldContext } from 'cortico/world.ts';
 
@@ -86,6 +88,35 @@ function fakeAramhex() {
   });
 }
 
+/**
+ * 101 峡谷分路榜的离线替身：中路五行，含一个 T0。`R17960` 这个别名与真实应答一致，
+ * 顺带证明「别名不写死」在整条链路上成立。
+ */
+function fakeRiftRank() {
+  const details = [
+    '1_105_T0_MIDDLE_52.96_5.36_13.72_268,31,75_0_0_0',
+    '2_3_T1_MIDDLE_51.35_6.93_4.4_901,86,91_18_0_0',
+    '3_112_T1_MIDDLE_50.92_8.85_11.68_38,101,84_-1_0_1',
+    '41_54_T2_MIDDLE_48.3_6.1_6.2_1_0_0_0',
+    '44_238_T4_MIDDLE_47.3_6.1_6.1_4_2_0_0',
+  ].join('#');
+  return new RiftRankSource({
+    now: () => Date.UTC(2026, 10, 27, 12, 0, 0),
+    fetchJson: async (url: string) => {
+      if (url.includes('versionlist')) return { data: [{ name: '16.23' }, { name: '16.22' }] };
+      // 只对 16.23 有数据：用来验证「客户端版本没数据就退一版，并在 note 里说出来」。
+      if (!url.includes('version_id=16.23')) return { data: { _fieldValues: { R17960: '' } } };
+      return {
+        data: {
+          _fieldValues: {
+            R17960: JSON.stringify({ dtstatdate: '20261126', datadetails: details }),
+          },
+        },
+      };
+    },
+  });
+}
+
 /** A client that answers the four paths this World uses, and can be told to stop answering any of them. */
 class FakeClient {
   readonly calls: string[] = [];
@@ -116,6 +147,8 @@ class FakeClient {
   /** `/lol-chat/v1/me` 的应答。云顶独立版在不在局内只能靠它的 `lol.gameStatus` 判。 */
   chatMe: unknown = { lol: { gameStatus: 'outOfGame', gameMode: 'KIWI', queueId: '', gameId: '' } };
   puuid = 'c091ef39-359e-5f7a-aba9-c9589ea1ef5e';
+  /** `/lol-end-of-game/v1/eog-stats-block` 的应答；`null` 表示 404（结算面板还没准备好）。 */
+  eogStats: unknown = null;
 
   async get(_credentials: ClientCredentials, path: string): Promise<unknown> {
     this.calls.push(path);
@@ -152,6 +185,9 @@ class FakeClient {
         return this.readyCheck;
       case '/lol-chat/v1/me':
         return this.chatMe;
+      case '/lol-end-of-game/v1/eog-stats-block':
+        if (this.eogStats === null) throw new LcuError('/lol-end-of-game/v1/eog-stats-block answered 404', 404);
+        return this.eogStats;
       default:
         throw new Error(`${path} answered 404`);
     }
@@ -169,6 +205,8 @@ function makeWorld(
   augments?: AugmentSource,
   extra: {
     aramhex?: AramhexSource;
+    /** 峡谷分路榜；默认给离线替身，单测不联网。 */
+    riftRank?: RiftRankSource;
     lcd?: LcdClient;
     post?(credentials: ClientCredentials, path: string): Promise<unknown>;
     metatft?: MetatftSource;
@@ -177,12 +215,21 @@ function makeWorld(
     presence?: () => Promise<RunningProcesses>;
     /** TFT 日志；默认没有，免得单测去读本机真在写的那份。 */
     tftLog?: () => TftLogFacts | null;
+    /** TFT 局末统计；默认没有，免得读进本机上上一局的残留。 */
+    tftEog?: () => { summary: TftEogSummary | null; mtimeMs: number; reason: string };
+    /** 部署目录；`voiceProfile = custom` 从这里读话术包。默认临时目录，读不到任何文件。 */
+    botDir?: string;
+    /** 账本文件；默认不注入（走构造函数里的部署目录推导）。 */
+    ledgerFile?: string;
   } = {},
 ) {
   const section = {
     ...coachDefaults(),
     enabled: true,
     pollSeconds: 1,
+    // 单测把两档都压到 1 秒：用例靠「推进 N 秒」来数拍子，档位切换不该偷偷改变拍数。
+    // 两档与退避本身的行为在 tests/polling.test.ts 里按秒数单测，这里只管接线。
+    idlePollSeconds: 1,
     // 默认指向一个不存在的日志，免得单测去读本机真实的那份。
     mayhemLog: join(tmpdir(), 'coach-no-such-icreate.log'),
     ...cfg,
@@ -191,6 +238,8 @@ function makeWorld(
     id: 'coach',
     cfg: section,
     timezone: 'Asia/Shanghai',
+    botName: 'Coo',
+    botDir: extra.botDir ?? join(tmpdir(), 'coach-no-such-botdir'),
     // 设置页写回配置就走这里；框架的实现是深合并进 worlds.coach 同时落盘，这里只需活对象同步。
     persist: (patch: Partial<CoachConfigSection>) => Object.assign(section, patch),
   } as unknown as WorldContext<CoachConfigSection>;
@@ -199,13 +248,16 @@ function makeWorld(
     credentials: async () => ({ credentials, tried: ['lockfile 可用（测试）'] }),
     presence: extra.presence ?? (async () => ({ client: true, lol: true, tft: false, game: false })),
     tftLog: extra.tftLog ?? (() => null),
+    tftEog: extra.tftEog ?? (() => ({ summary: null, mtimeMs: 0, reason: '测试没有准备局末统计' })),
     aramhex: extra.aramhex ?? fakeAramhex(),
+    riftRank: extra.riftRank ?? fakeRiftRank(),
     // 局内接口默认不可用：没有对局的机器上本来就不会有人听 2999。
     lcd: extra.lcd ?? new LcdClient({ get: async () => { throw new Error('2999 没人应答'); } }),
     ...(augments ? { augments } : {}),
     ...(extra.post ? { post: extra.post } : {}),
     ...(extra.metatft ? { metatft: extra.metatft } : { metatft: fakeMetatft() }),
     ...(extra.tftStatic ? { tftStatic: extra.tftStatic } : { tftStatic: fakeTftStatic() }),
+    ...(extra.ledgerFile ? { ledgerFile: extra.ledgerFile } : {}),
   });
   // 设置页的测试要断言「某些字段没有被写进去」，所以把活配置段挂到实例上。
   (world as unknown as { cfgForTest: CoachConfigSection }).cfgForTest = section;
@@ -227,10 +279,10 @@ function eventsOf(host: WorldHost, type: string): Array<Record<string, unknown>>
   return calls.map(([event]) => event).filter((event) => event.type === type);
 }
 
-async function toolText(world: CoachWorld, name: string): Promise<string> {
+async function toolText(world: CoachWorld, name: string, args: Record<string, unknown> = {}): Promise<string> {
   const tool = world.tools().find((decl) => decl.name === name);
   if (!tool) throw new Error(`no tool ${name}`);
-  const result = await tool.handler({}, {} as never);
+  const result = await tool.handler(args, {} as never);
   return String(result);
 }
 
@@ -352,7 +404,8 @@ describe('CoachWorld', () => {
     await vi.advanceTimersByTimeAsync(1000);
 
     const live = await toolText(world, 'coach_live');
-    expect(live).toContain('刚才值得说的：');
+    // 回看报事实与条数，不复述「它当时说的原话」（§13.5）。
+    expect(live).toContain('这一局说过 1 条（事实）：');
     expect(live).toContain('进了（单双排）');
   });
 
@@ -362,7 +415,7 @@ describe('CoachWorld', () => {
     let current: ClientCredentials | null = LOCKFILE;
     const ctx = {
       id: 'coach',
-      cfg: { ...coachDefaults(), enabled: true, pollSeconds: 1 } as CoachConfigSection,
+      cfg: { ...coachDefaults(), enabled: true, pollSeconds: 1, idlePollSeconds: 1 } as CoachConfigSection,
       timezone: 'Asia/Shanghai',
     } as unknown as WorldContext<CoachConfigSection>;
     const world = new CoachWorld(ctx, {
@@ -414,7 +467,8 @@ describe('CoachWorld', () => {
     expect(await toolText(world, 'coach_health')).toContain('当前错误');
 
     client.failSession = false;
-    await vi.advanceTimersByTimeAsync(1000);
+    // 失败过一拍，退避把间隔翻了一倍：等 2 秒才有下一拍，1 秒是不够的（见 `polling.ts`）。
+    await vi.advanceTimersByTimeAsync(2000);
     expect(await toolText(world, 'coach_state')).toContain('阶段：大厅');
   });
 
@@ -484,7 +538,7 @@ describe('CoachWorld', () => {
     const resolver = vi.fn(async () => ({ credentials: null, tried: ['lockfile 没读到（缺失或 0 字节占位）'] }));
     const ctx = {
       id: 'coach',
-      cfg: { ...coachDefaults(), enabled: true, pollSeconds: 1 } as CoachConfigSection,
+      cfg: { ...coachDefaults(), enabled: true, pollSeconds: 1, idlePollSeconds: 1 } as CoachConfigSection,
       timezone: 'Asia/Shanghai',
     } as unknown as WorldContext<CoachConfigSection>;
     const world = new CoachWorld(ctx, { credentials: resolver, presence: async () => ({ client: false, lol: false, tft: false, game: false }) });
@@ -918,7 +972,130 @@ describe('M3 赛前建议', () => {
     expect(state).toContain('刚打完的一局');
   });
 
-  it('lists the draft and says the source is missing for ranked', async () => {
+  it('names the result in the game-over line when the in-match channel saw GameEnd', async () => {
+    vi.useFakeTimers();
+    const client = new FakeClient();
+    client.session = { phase: 'InProgress', gameData: { gameMode: 'CLASSIC', gameId: 9101, queue: { id: 420 } } };
+    const events = [{ EventID: 99, EventName: 'GameEnd', EventTime: 1574, Result: 'Win' }];
+    const host = makeHost();
+    const world = makeWorld(client, LOCKFILE, {}, undefined, { lcd: aramLcd(() => events) });
+    started.push(world);
+    await world.start(host);
+    await vi.advanceTimersByTimeAsync(1000);
+
+    // 结算阶段客户端不再给 gameId，也不再给 GameEnd——胜负只能是局内最后一拍冻下来的。
+    client.session = { phase: 'EndOfGame', gameData: { queue: { id: 420 } } };
+    await vi.advanceTimersByTimeAsync(3000);
+
+    const gameOver = (host.pushEvent as unknown as { mock: { calls: Array<[Record<string, unknown>]> } }).mock.calls
+      .map(([event]) => event)
+      .filter((event) => event.type === GAMEOVER_EVENT);
+    expect(gameOver).toHaveLength(1);
+    expect(String(gameOver[0].text)).toContain('这一局赢了（26:14）');
+    expect(gameOver[0].meta).toMatchObject({ result: 'win', resultSource: 'lcd', durationSec: 1574 });
+
+    // 页面那一行读短式：「上一局：赢了（26:14） · 局内结束事件」。用长式会读成「上一局：这一局赢了」。
+    const page = await panelCall<{ gameState: { result: string; resultLabel: string; resultSource: string } }>(
+      world,
+      'status',
+      'status',
+    );
+    expect(page.gameState).toMatchObject({ result: 'win', resultLabel: '赢了（26:14）', resultSource: 'lcd' });
+  });
+
+  it('fills the result from the end-of-game panel when the last in-match tick missed GameEnd', async () => {
+    vi.useFakeTimers();
+    const client = new FakeClient();
+    client.session = { phase: 'InProgress', gameData: { gameMode: 'CLASSIC', gameId: 9102, queue: { id: 420 } } };
+    client.eogStats = {
+      gameLength: 1_234_000,
+      participants: [
+        { summonerName: '打野#1122', teamId: 100 },
+        { summonerName: '另一位#3344', teamId: 200 },
+      ],
+      teams: [
+        { teamId: 100, win: 'Fail' },
+        { teamId: 200, win: 'Win' },
+      ],
+    };
+    // 局内只给名单与自己是谁，`eventdata` 里没有 GameEnd——这正是要补的那种局。
+    const lcd = new LcdClient({
+      get: async (path: string) => {
+        if (path.endsWith('playerlist')) {
+          return [
+            { summonerName: '打野#1122', championName: 'Zed', team: 'ORDER' },
+            { summonerName: '另一位#3344', championName: 'Yasuo', team: 'CHAOS' },
+          ];
+        }
+        if (path.endsWith('activeplayername')) return '打野#1122';
+        if (path.endsWith('eventdata')) return { Events: [] };
+        if (path.endsWith('allgamedata')) return { gameData: { gameTime: 1200 } };
+        throw new Error(`${path} answered 404`);
+      },
+    });
+    const host = makeHost();
+    const world = makeWorld(client, LOCKFILE, {}, undefined, { lcd });
+    started.push(world);
+    await world.start(host);
+    await vi.advanceTimersByTimeAsync(1000);
+
+    client.session = { phase: 'EndOfGame', gameData: { queue: { id: 420 } } };
+    await vi.advanceTimersByTimeAsync(3000);
+
+    const gameOver = (host.pushEvent as unknown as { mock: { calls: Array<[Record<string, unknown>]> } }).mock.calls
+      .map(([event]) => event)
+      .filter((event) => event.type === GAMEOVER_EVENT);
+    expect(gameOver).toHaveLength(1);
+    expect(String(gameOver[0].text)).toContain('这一局输了（20:34）');
+    expect(gameOver[0].meta).toMatchObject({ result: 'loss', resultSource: 'eog' });
+    // 同一句短式：健康检查里也不再套一层「这一局」。
+    expect(await toolText(world, 'coach_health')).toContain('上一局胜负：输了（20:34），来源 结算面板');
+    // 赛后一页：一局只推一次，正文是四段而不是一句状态。
+    const resultEvents = eventsOf(host, RESULT_EVENT);
+    expect(resultEvents).toHaveLength(1);
+    expect(String(resultEvents[0].text)).toContain('结果：这一局输了（20:34）');
+    expect(String(resultEvents[0].text)).toContain('双方：');
+    expect(resultEvents[0].meta).toMatchObject({ outcome: 'loss', panel: true });
+    const page = await toolText(world, 'coach_result');
+    expect(page).toContain('结果：这一局输了（20:34）');
+    expect(page).toContain('我：结算面板没给数据');
+    // 不重复推：再走几拍仍只有一条。
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(eventsOf(host, RESULT_EVENT)).toHaveLength(1);
+  });
+
+  it('does not write a post-game page for a remake, but says why', async () => {
+    vi.useFakeTimers();
+    const client = new FakeClient();
+    client.session = { phase: 'InProgress', gameData: { gameMode: 'CLASSIC', gameId: 9103, queue: { id: 420 } } };
+    client.eogStats = {
+      gameLength: 120_000,
+      participants: [
+        { summonerName: '打野#1122', teamId: 100 },
+        { summonerName: '另一位#3344', teamId: 200 },
+      ],
+      teams: [
+        { teamId: 100, win: 'Fail' },
+        { teamId: 200, win: 'Win' },
+      ],
+    };
+    const host = makeHost();
+    const world = makeWorld(client, LOCKFILE, {}, undefined, { lcd: new LcdClient({ get: async () => { throw new Error('404'); } }) });
+    started.push(world);
+    await world.start(host);
+    await vi.advanceTimersByTimeAsync(1000);
+
+    client.session = { phase: 'EndOfGame', gameData: { queue: { id: 420 } } };
+    await vi.advanceTimersByTimeAsync(3000);
+
+    // 「对局结束」照常推，复盘不推。
+    expect(eventsOf(host, GAMEOVER_EVENT)).toHaveLength(1);
+    expect(eventsOf(host, RESULT_EVENT)).toHaveLength(0);
+    expect(await toolText(world, 'coach_result')).toContain('重开（02:00），不做复盘');
+    expect(await toolText(world, 'coach_health')).toContain('重开（02:00），不做复盘');
+  });
+
+  it('lists the draft and the lane board for ranked', async () => {
     const client = new FakeClient();
     client.session = { phase: 'ChampSelect', gameData: { gameMode: 'CLASSIC', gameId: 99, queue: { id: 420 } } };
     client.champSelect = {
@@ -937,8 +1114,11 @@ describe('M3 赛前建议', () => {
     expect(text).toContain('中单 劫');
     expect(text).toContain('对方');
     expect(text).toContain('禁用：己方 安妮；对方 亚索');
-    expect(text).toContain('没有可信的公开胜率源');
-    expect(text).not.toContain('排第');
+    // 峡谷榜接上以后，这里给的是分路榜与禁用参考，不再是「没有可信源」。
+    expect(text).toContain('峡谷英雄榜（中路榜，不是指令）');
+    expect(text).toContain('数据：101 峡谷英雄榜');
+    // 大乱斗榜的名次措辞不该出现在峡谷这一档。
+    expect(text).not.toContain('在大乱斗排第');
   });
 
   it('passes a champion name through to the board', async () => {
@@ -1039,7 +1219,7 @@ describe('R2 英雄推荐', () => {
     expect(text).toContain('快照 2026-11-26');
   });
 
-  it('gives the rift structure and keeps every win rate out of it', async () => {
+  it('gives the lane board during the draft and keeps every win rate out of it', async () => {
     const client = new FakeClient();
     client.session = { phase: 'ChampSelect', gameData: { gameMode: 'CLASSIC', gameId: 99, queue: { id: 420 } } };
     client.champSelect = {
@@ -1058,10 +1238,66 @@ describe('R2 英雄推荐', () => {
     await world.start(makeHost());
 
     const text = await toolText(world, 'coach_advice');
-    expect(text).toContain('阵容结构（按客户端职业标签统计');
-    expect(text).toContain('前排：已选里没有坦克或战士标签');
+    // BP 中间不给阵容分析：双方还没锁完，那时说结构只能是「己方还没选人」。
+    expect(text).not.toContain('阵容分析');
     expect(text).toContain('还没定人的位置：上单');
-    expect(text).not.toContain('%'); // 峡谷这一档没有任何胜率数字
+    // 峡谷现在有 101 的分路榜：胜率与禁用率都来自这一份，并且带快照日与退版说明。
+    expect(text).toContain('峡谷英雄榜（中路榜，不是指令）');
+    expect(text).toContain('你现在这个 劫：中路榜第 44 名');
+    expect(text).toContain('还没被禁、也还没被选的榜上最强三个');
+    expect(text).toContain('数据：101 峡谷英雄榜 16.23');
+    // 已经禁掉的（1 / 157）不该出现在「还没被禁」的名单里。
+    const lists = text.split('\n').filter((line) => line.includes('还没被禁'));
+    expect(lists.join('\n')).not.toContain('安妮');
+    expect(lists.join('\n')).not.toContain('亚索');
+    // 只给名单与名次，不给动作指令（R2.4）。
+    for (const word of ['禁掉', '应该禁', '你必须', '选它']) expect(text).not.toContain(word);
+  });
+
+  it('pushes the line-up analysis once, between the draft and the loading screen', async () => {
+    vi.useFakeTimers();
+    const client = new FakeClient();
+    client.session = { phase: 'ChampSelect', gameData: { gameMode: 'CLASSIC', gameId: 4242, queue: { id: 420 } } };
+    const picks = [238, 54, 222, 1, 412];
+    client.champSelect = {
+      localPlayerCellId: 0,
+      timer: { phase: 'FINALIZATION' },
+      bans: { myTeamBans: [], theirTeamBans: [] },
+      myTeam: picks.map((championId, index) => ({ cellId: index, championId, assignedPosition: ['MIDDLE', 'TOP', 'BOTTOM', 'JUNGLE', 'UTILITY'][index] })),
+      theirTeam: [157, 950].map((championId, index) => ({ cellId: 5 + index, championId, assignedPosition: ['MIDDLE', 'JUNGLE'][index] })),
+      actions: [...picks, 157, 950].map((championId, index) => [
+        { actorCellId: index, championId, type: 'pick', completed: true, isAllyAction: index < 5 },
+      ]),
+    };
+    const host = makeHost();
+    const world = makeWorld(client, LOCKFILE, {}, undefined, {
+      lcd: riftLcd(() => [{ EventID: 1, EventName: 'GameStart', EventTime: 5 }]),
+    });
+    started.push(world);
+    await world.start(host);
+
+    const adviceTexts = (): string[] => eventsOf(host, ADVICE_EVENT).map((event) => String(event.text));
+    // 选人阶段不推「BP 已结束」那一条：它要等双方都锁完才有意义。
+    expect(adviceTexts().some((text) => text.includes('BP 已结束'))).toBe(false);
+
+    // BP 结束 → 载入：会话已经读不到了，分析用的是离开选人时留下的那一份。
+    client.session = { phase: 'GameStart', gameData: { gameMode: 'CLASSIC', gameId: 4242, queue: { id: 420 } } };
+    client.champSelect = null;
+    await vi.advanceTimersByTimeAsync(3000);
+
+    const lineup = adviceTexts().filter((text) => text.includes('BP 已结束'));
+    expect(lineup).toHaveLength(1);
+    expect(lineup[0]).toContain('BP 已结束');
+    expect(lineup[0]).toContain('双方已选');
+
+    // 同一份事实用 `coach_advice` 问也答得出来：载入阶段会话已关，靠缓存的 finalSelect。
+    const advice = await toolText(world, 'coach_advice');
+    expect(advice).toContain('阵容分析（按客户端职业标签统计');
+    expect(advice).toContain('己方 5 人已选');
+
+    // 同一局不再推第二次。
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(adviceTexts().filter((text) => text.includes('BP 已结束'))).toHaveLength(1);
   });
 
   it('names both sides’ best ranks in coach_live during an ARAM match', async () => {
@@ -1393,6 +1629,24 @@ describe('设置面板', () => {
     expect(state.hideAugmentWinRates).toBe(false);
     expect(state.mayhem).toBe(true);
     expect(state.onlineTables).toBe(true);
+    // 页面需要的个性化项：档位、按线覆盖、读取频率。
+    expect(state.voiceLevel).toBe('normal');
+    expect(state.pollSeconds).toBe(1);
+    expect(state.pollSecondsMin).toBe(1);
+    expect(state.pollSecondsMax).toBe(30);
+    // 选项与文案由服务端给：页面不另抄一份档位表。
+    expect(state.voiceLevelOptions).toEqual([
+      { value: 'off', label: '关（只留阶段与结束）' },
+      { value: 'quiet', label: '安静（只留三选一与赛果）' },
+      { value: 'normal', label: '正常' },
+      { value: 'chatty', label: '话多（静默窗口减半）' },
+    ]);
+    expect((state.voiceLineOptions as unknown[])[0]).toEqual({ value: '', label: '跟随总档位' });
+    expect(state.voiceEffective).toBe('峡谷 正常｜大乱斗 正常｜云顶 正常');
+    // 野区计时已撤回：页面上不再有规则表与资源提醒这两项。
+    expect(state.objectiveRules).toBeUndefined();
+    expect(state.objectiveCallout).toBeUndefined();
+    expect(state.dropped).toEqual([]);
   });
 
   it('writes a switch into the section and answers with the state after the write', async () => {
@@ -1411,15 +1665,66 @@ describe('设置面板', () => {
     expect((await panelCall<Record<string, unknown>>(world, 'config', 'save', [{ autoAcceptDelaySeconds: 2.5 }])).autoAcceptDelaySeconds).toBe(3);
   });
 
-  it('drops fields the panel is not allowed to write', async () => {
-    const world = makeWorld(new FakeClient(), LOCKFILE, { pollSeconds: 2, autoAcceptDelaySeconds: 1 });
-    const state = await panelCall<Record<string, unknown>>(world, 'config', 'save', [
-      { pollSeconds: 9, lockfile: 'C://somewhere', autoAcceptDelaySeconds: 'abc' },
+  it('writes the voice level, keeps the per-line overrides, and clears one with an empty string', async () => {
+    const world = makeWorld(new FakeClient(), LOCKFILE, { voiceAram: 'quiet' });
+    const chatty = await panelCall<{ voiceLevel: string; voiceAram: string; voiceEffective: string }>(world, 'config', 'save', [
+      { voiceLevel: 'chatty' },
     ]);
-    // 三样都不是面板的字段或类型不对，一律不写。
-    expect(configOf(world).pollSeconds).toBe(2);
+    expect(chatty.voiceLevel).toBe('chatty');
+    // 覆盖还在：改总档位不该顺手清掉某一行的例外。
+    expect(chatty.voiceAram).toBe('quiet');
+    expect(chatty.voiceEffective).toBe('峡谷 话多｜大乱斗 安静｜云顶 话多');
+
+    const followed = await panelCall<{ voiceAram: string; voiceEffective: string }>(world, 'config', 'save', [{ voiceAram: '' }]);
+    expect(followed.voiceAram).toBe('');
+    expect(followed.voiceEffective).toBe('峡谷 话多｜大乱斗 话多｜云顶 话多');
+  });
+
+  it('clamps the read interval to 1–30 and re-arms the timer instead of waiting for a restart', async () => {
+    vi.useFakeTimers();
+    const client = new FakeClient();
+    const world = makeWorld(client, LOCKFILE, { pollSeconds: 1 });
+    started.push(world);
+    await world.start(makeHost());
+    const before = client.count('/lol-gameflow/v1/session');
+
+    const state = await panelCall<{ pollSeconds: number }>(world, 'config', 'save', [{ pollSeconds: 999 }]);
+    expect(state.pollSeconds).toBe(30);
+    // 按新的间隔排拍：3 秒里不该有第二拍，8 秒后必须有一拍。
+    // 大厅没有活局，实际生效的是待机档，所以两个键一起改才等于「节奏变成 8 秒」。
+    await panelCall(world, 'config', 'save', [{ pollSeconds: 8, idlePollSeconds: 8 }]);
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(client.count('/lol-gameflow/v1/session')).toBe(before);
+    await vi.advanceTimersByTimeAsync(5100);
+    expect(client.count('/lol-gameflow/v1/session')).toBe(before + 1);
+  });
+
+  it('names the keys it refused instead of dropping them silently', async () => {
+    const world = makeWorld(new FakeClient());
+    const state = await panelCall<{ dropped: string[] }>(world, 'config', 'save', [
+      { voiceLevel: 'loud', pollSeconds: 'soon', tftShopOdds: 42 },
+    ]);
+    // 页面要能说「这条没写进去」：静默丢弃会让页面留着旧值却报「已保存」。
+    expect(state.dropped).toEqual(['voiceLevel', 'pollSeconds']);
+  });
+
+  it('no longer answers with a rule-table state: the page has no such section', async () => {
+    const world = makeWorld(new FakeClient());
+    const state = await panelCall<Record<string, unknown>>(world, 'config', 'save', [{ objectiveRules: '{oops' }]);
+    // 老配置里可能还留着这个键，但页面不再读写它，也不该报「已保存」。
+    expect(state.objectiveRulesKind).toBeUndefined();
+    expect((configOf(world) as unknown as Record<string, unknown>).objectiveRules).toBeUndefined();
+  });
+
+  it('keeps the keys that are not a switch out of the form', async () => {
+    const world = makeWorld(new FakeClient(), LOCKFILE, { autoAcceptDelaySeconds: 1 });
+    const state = await panelCall<Record<string, unknown>>(world, 'config', 'save', [
+      { lockfile: 'C://somewhere', autoAcceptDelaySeconds: 'abc' },
+    ]);
+    // 安装路径与概率表仍归配置文件；类型不对的延迟不进配置，并且被点名。
     expect(configOf(world).lockfile).toBe('');
     expect(state.autoAcceptDelaySeconds).toBe(1);
+    expect(state.dropped).toEqual(['autoAcceptDelaySeconds']);
   });
 
   it('cancels a scheduled accept the moment the switch is turned off', async () => {
@@ -1577,7 +1882,10 @@ describe('TFT 独立版（gameflow 恒为 None）', () => {
       queueId: 6080,
       queueName: '自然之力 恭喜发财 (BETA)',
       afkCheck: false,
+      afkAt: null,
       choiceCount: 0,
+      choiceAt: null,
+      choiceEvent: '',
       ageMs: 1000,
     };
     const world = makeWorld(client, LOCKFILE, {}, undefined, { presence: tftUp, tftLog: () => log });
@@ -1622,6 +1930,405 @@ describe('TFT 独立版（gameflow 恒为 None）', () => {
     const tft = status.tft as Record<string, unknown>;
     expect(tft.kind).toBe('ingame');
     expect(String(tft.line)).toContain('云顶：局内');
+  });
+});
+
+// ── 云顶线：它不写 gameflow，播报与局末一页都从日志与局末统计来（TF3–TF6） ──
+
+describe('云顶线（TF3–TF6）', () => {
+  const tftUp = async () => ({ client: true, lol: true, tft: true, game: false });
+
+  /** 实测形态：session 404、phase None，只有 TFT 进程在。 */
+  function tftOnly(): FakeClient {
+    const client = new FakeClient();
+    client.phase = 'None';
+    client.session404 = true;
+    client.chatMe = { lol: { gameStatus: 'outOfGame' } };
+    return client;
+  }
+
+  const LOG_BASE = '2026-11-26T14:10:00.000Z';
+
+  function log(over: Partial<TftLogFacts> = {}): TftLogFacts {
+    return {
+      at: LOG_BASE,
+      firstAt: null,
+      lobbyState: 'ingame',
+      phase: 'combat',
+      queueId: 1100,
+      queueName: '云顶之弈 排位',
+      afkCheck: false,
+      afkAt: null,
+      choiceCount: null,
+      choiceAt: null,
+      choiceEvent: '',
+      ageMs: 1000,
+      ...over,
+    };
+  }
+
+  const momentsOf = (host: WorldHost) => eventsOf(host, MOMENT_EVENT).map((event) => ({
+    text: String(event.text),
+    meta: (event.meta ?? {}) as Record<string, unknown>,
+  }));
+
+  it('进局说一句：承认看不到棋盘，并留一个问句；下一拍不重播', async () => {
+    vi.useFakeTimers();
+    const client = tftOnly();
+    const current = log();
+    const host = makeHost();
+    const world = makeWorld(client, LOCKFILE, {}, undefined, { presence: tftUp, tftLog: () => current });
+    started.push(world);
+    await world.start(host);
+
+    const said = momentsOf(host);
+    expect(said).toHaveLength(1);
+    expect(said[0].text).toContain('我看不到你的棋盘');
+    expect(said[0].meta.ask).toBe('这局打算走哪套？');
+    expect(said[0].meta.line).toBe('tft');
+
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(momentsOf(host)).toHaveLength(1);
+  });
+
+  it('确认框只提醒，不说「我替你点了」', async () => {
+    const client = tftOnly();
+    const current = log({
+      lobbyState: 'matchmaking',
+      phase: '',
+      afkCheck: true,
+      afkAt: '2026-11-26T14:07:57.204Z',
+    });
+    const host = makeHost();
+    const world = makeWorld(client, LOCKFILE, {}, undefined, { presence: tftUp, tftLog: () => current });
+    started.push(world);
+    await world.start(host);
+
+    const said = momentsOf(host);
+    expect(said).toHaveLength(1);
+    expect(said[0].text).toContain('这个框只能你点');
+    expect(said[0].meta.kind).toBe('milestone');
+  });
+
+  it('强化窗口推 choice，同一个窗口不重复；正文里没有强化名', async () => {
+    vi.useFakeTimers();
+    const client = tftOnly();
+    let current = log();
+    const host = makeHost();
+    const world = makeWorld(client, LOCKFILE, {}, undefined, { presence: tftUp, tftLog: () => current });
+    started.push(world);
+    await world.start(host);
+
+    current = log({ choiceAt: '2026-11-26T14:09:30.000Z', choiceCount: 3, choiceEvent: 'BeginGame' });
+    await vi.advanceTimersByTimeAsync(3000);
+    const choices = momentsOf(host).filter((moment) => moment.meta.kind === 'choice');
+    expect(choices).toHaveLength(1);
+    expect(choices[0].text).toBe('该选强化了。');
+
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(momentsOf(host).filter((moment) => moment.meta.kind === 'choice')).toHaveLength(1);
+  });
+
+  it('安静档：进局那句被档位挡掉，强化窗口照说但不提问', async () => {
+    vi.useFakeTimers();
+    const client = tftOnly();
+    let current = log();
+    const host = makeHost();
+    const world = makeWorld(client, LOCKFILE, { voiceTft: 'quiet' }, undefined, { presence: tftUp, tftLog: () => current });
+    started.push(world);
+    await world.start(host);
+    expect(momentsOf(host)).toHaveLength(0);
+
+    current = log({ choiceAt: '2026-11-26T14:09:30.000Z', choiceCount: 3 });
+    await vi.advanceTimersByTimeAsync(3000);
+    const said = momentsOf(host);
+    expect(said).toHaveLength(1);
+    expect(said[0].meta.ask).toBe('');
+  });
+
+  it('离开局内推一页：名次、时长、赛前对照；coach_result 是同一份', async () => {
+    vi.useFakeTimers();
+    const client = tftOnly();
+    let current = log();
+    const summary: TftEogSummary = {
+      gameId: 9011,
+      queueId: 1100,
+      durationSec: 1884,
+      placement: 3,
+      augments: ['Boxing Lessons'],
+      pieces: ['DA_18_A', 'DA_18_B', 'DA_18_C', 'DA_18_D'].map((apiName) => ({ apiName, name: null })),
+      note: '局末统计读到了',
+    };
+    const host = makeHost();
+    const world = makeWorld(client, LOCKFILE, {}, undefined, {
+      presence: tftUp,
+      tftLog: () => current,
+      tftEog: () => ({ summary, mtimeMs: Date.now(), reason: '局末统计读到了' }),
+      metatft: fakeMetatftFourUnits(),
+    });
+    started.push(world);
+    await world.start(host);
+    // 赛前先看一眼榜：局末的「对照」只用已经取到过的那一份，不在结算时再拉。
+    await toolText(world, 'coach_tft_comps');
+
+    current = log({ lobbyState: 'frontend', phase: '' });
+    await vi.advanceTimersByTimeAsync(3000);
+
+    const pages = eventsOf(host, RESULT_EVENT);
+    expect(pages).toHaveLength(1);
+    const text = String(pages[0].text);
+    expect(text).toContain('第 3 名');
+    expect(text).toContain('31:24');
+    expect(text).toContain('对照：');
+    expect(text).toContain('弈子重合 4 个');
+    expect(String(await toolText(world, 'coach_result'))).toContain('第 3 名');
+  });
+
+  it('局末统计没读到时也给一页，说清缺的是统计而不是这一局', async () => {
+    vi.useFakeTimers();
+    const client = tftOnly();
+    let current = log();
+    const host = makeHost();
+    const world = makeWorld(client, LOCKFILE, {}, undefined, {
+      presence: tftUp,
+      tftLog: () => current,
+      tftEog: () => ({ summary: null, mtimeMs: 0, reason: '没有局末统计（这一局可能没写完）' }),
+    });
+    started.push(world);
+    await world.start(host);
+
+    current = log({ lobbyState: 'frontend', phase: '' });
+    await vi.advanceTimersByTimeAsync(3000);
+
+    const pages = eventsOf(host, RESULT_EVENT);
+    expect(pages).toHaveLength(1);
+    expect(String(pages[0].text)).toContain('没读到局末统计');
+    expect(String(await toolText(world, 'coach_result'))).toContain('没读到局末统计');
+  });
+
+  it('跨模式不串台：峡谷打完后再打完云顶，coach_result 给云顶那一页', async () => {
+    vi.useFakeTimers();
+    const client = new FakeClient();
+    client.session = { phase: 'InProgress', gameData: { gameMode: 'CLASSIC', gameId: 9102, queue: { id: 420 } } };
+    client.eogStats = {
+      gameLength: 1_234_000,
+      participants: [
+        { summonerName: '打野#1122', teamId: 100 },
+        { summonerName: '另一位#3344', teamId: 200 },
+      ],
+      teams: [
+        { teamId: 100, win: 'Fail' },
+        { teamId: 200, win: 'Win' },
+      ],
+    };
+    let tftRunning = false;
+    let facts: TftLogFacts | null = null;
+    const world = makeWorld(client, LOCKFILE, {}, undefined, {
+      presence: async () => ({ client: true, lol: true, tft: tftRunning, game: false }),
+      tftLog: () => facts,
+      tftEog: () => ({
+        summary: {
+          gameId: 9012,
+          queueId: 1100,
+          durationSec: 1884,
+          placement: 2,
+          augments: [],
+          pieces: [],
+          note: '局末统计读到了',
+        },
+        mtimeMs: Date.now(),
+        reason: '局末统计读到了',
+      }),
+    });
+    started.push(world);
+    await world.start(makeHost());
+    await vi.advanceTimersByTimeAsync(1000);
+
+    // 一局峡谷打完：这一页先冻住，`coach_result` 答它。
+    client.session = { phase: 'EndOfGame', gameData: { queue: { id: 420 } } };
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(await toolText(world, 'coach_result')).toContain('结果：');
+
+    // 同一台机器接着开云顶独立版：云顶不写 gameflow，这一页必须顶掉上一局峡谷那页。
+    // 进程状态有 20 秒缓存，推过这个窗口才会看到 TFT 进程上线。
+    tftRunning = true;
+    facts = log();
+    await vi.advanceTimersByTimeAsync(21_000);
+    facts = log({ lobbyState: 'frontend', phase: '' });
+    await vi.advanceTimersByTimeAsync(3000);
+
+    const page = await toolText(world, 'coach_result');
+    expect(page).toContain('第 2 名');
+    expect(page).not.toContain('结算面板');
+    expect(await toolText(world, 'coach_health')).toContain('赛后一页：已生成（云顶局末统计）');
+  });
+
+  it('coach_live 在独立版里也走云顶口径：不读 2999，并说明看不到棋盘', async () => {
+    const client = tftOnly();
+    const current = log();
+    const world = makeWorld(client, LOCKFILE, {}, undefined, { presence: tftUp, tftLog: () => current });
+    started.push(world);
+    await world.start(makeHost());
+
+    const live = await toolText(world, 'coach_live');
+    expect(live).toContain('coach_tft_comps');
+    expect(live).toContain('看不到你的棋盘');
+    expect(live).not.toContain('2999');
+    expect(client.count('/lol-end-of-game/v1/state')).toBe(0);
+  });
+
+  it('独立版下 coach_tft_comps 用日志里的队列，不再说「不是云顶队列」', async () => {    const client = tftOnly();
+    const current = log();
+    const world = makeWorld(client, LOCKFILE, {}, undefined, { presence: tftUp, tftLog: () => current });
+    started.push(world);
+    await world.start(makeHost());
+
+    const text = await toolText(world, 'coach_tft_comps');
+    expect(text).not.toContain('现在不是云顶队列');
+    expect(text).toContain('队列来源：TFT 日志');
+  });
+
+  it('health 里能看到云顶这一局说了几条、局末读没读到', async () => {
+    vi.useFakeTimers();
+    const client = tftOnly();
+    let current = log();
+    const world = makeWorld(client, LOCKFILE, {}, undefined, {
+      presence: tftUp,
+      tftLog: () => current,
+      tftEog: () => ({ summary: null, mtimeMs: 0, reason: '没有局末统计' }),
+    });
+    started.push(world);
+    await world.start(makeHost());
+    expect(await toolText(world, 'coach_health')).toContain('云顶播报：');
+
+    current = log({ lobbyState: 'frontend', phase: '' });
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(await toolText(world, 'coach_health')).toContain('云顶局末：');
+  });
+});
+
+/** 四弈子的阵容榜替身：局末的棋子和它对得上，`对照` 才有话可说。 */
+function fakeMetatftFourUnits() {
+  return new MetatftSource({
+    fetchJson: async (url: string) => {
+      if (url.includes('comps_stats')) {
+        return { results: [{ cluster: '', places: [999_999] }, { cluster: '426001', places: [1000, 1200, 1300, 1200, 1100, 900, 800, 500] }] };
+      }
+      if (url.endsWith('comps_data')) {
+        return {
+          results: {
+            data: {
+              tft_set: 'TFTSet18',
+              cluster_details: {
+                '426001': { units_string: 'DA_18_A, DA_18_B, DA_18_C, DA_18_D', traits_string: 'DA_18_Defender_3' },
+              },
+            },
+            games: {},
+          },
+          updated: 1_795_685_605_658,
+          tft_set: 'TFTSet18',
+          queue_id: 1100,
+        };
+      }
+      return { results: { '426001': { augments: [] } } };
+    },
+  });
+}
+
+// ── 锻造器（AR10）与话痨档位（SH6） ───────────────────────────────────
+
+/** 三张锻造器：名字在资料表里全查得到，说明写着「获得 N 个【属性锻造器】」。 */
+function fakeAugmentsWithAnvil() {
+  return new AugmentSource({
+    fetchJson: async (url: string) =>
+      url.includes('gtimg')
+        ? [
+            { augmentID: 1404, name_en: 'ARAM_Stats', name_cn: '属性！', level: 'kSilver', tooltip: '获得2个【属性锻造器】！' },
+            { augmentID: 1403, name_en: 'ARAM_StatsOnStats', name_cn: '属性叠属性！', level: 'kGold', tooltip: '获得3个【属性锻造器】！' },
+            {
+              augmentID: 1402,
+              name_en: 'ARAM_StatsOnStatsOnStats',
+              name_cn: '属性叠属性叠属性！',
+              level: 'kPrismatic',
+              tooltip: '获得4个【属性锻造器】！',
+            },
+          ]
+        : { data: { _fieldValues: { enc: JSON.stringify({ dtstatdate: '20261124', augmentlist: '' }) } } },
+  });
+}
+
+describe('锻造器不推荐（AR10）', () => {
+  it('三张全是锻造器：明细照推、一句话不说', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'coach-log-'));
+    const path = join(dir, 'main.log');
+    writeFileSync(
+      path,
+      logLine(nowStamp(), candidates('ARAM_Stats', 'ARAM_StatsOnStats', 'ARAM_StatsOnStatsOnStats')),
+      'utf8',
+    );
+
+    const client = new FakeClient();
+    client.session = mayhemSession();
+    const host = makeHost();
+    const world = makeWorld(client, LOCKFILE, { mayhemLog: path }, fakeAugmentsWithAnvil());
+    started.push(world);
+    await world.start(host);
+
+    // 事实照旧可查：这一轮是哪三张、为什么没有建议。
+    const details = augmentEvents(host);
+    expect(details).toHaveLength(1);
+    expect(String(details[0].text)).toContain('三张都是锻造器类：不排序、不播报');
+    // 但没有一句「该选哪张」：后期每次买锻造器都来一句，是最吵的沉默。
+    // 进局那句 milestone 不受影响——它不是这一轮候选的建议。
+    const choices = eventsOf(host, MOMENT_EVENT).filter((event) => (event.meta as { kind?: string })?.kind === 'choice');
+    expect(choices).toHaveLength(0);
+  });
+});
+
+describe('话痨档位（SH6）', () => {
+  it('档位为 off 时进局不播报，阶段事件照旧', async () => {
+    vi.useFakeTimers();
+    const client = new FakeClient();
+    const host = makeHost();
+    const world = makeWorld(client, LOCKFILE, { voiceLevel: 'off' });
+    started.push(world);
+    await world.start(host);
+
+    client.session = { phase: 'InProgress', gameData: { gameMode: 'CLASSIC', queue: { id: 420 }, gameId: 9101 } };
+    await vi.advanceTimersByTimeAsync(1000);
+
+    expect(eventsOf(host, MOMENT_EVENT)).toHaveLength(0);
+    expect(eventsOf(host, PHASE_EVENT).length).toBeGreaterThan(0);
+  });
+
+  it('认不出的档位按 normal 走，不会把这一局说哑', async () => {
+    vi.useFakeTimers();
+    const client = new FakeClient();
+    const host = makeHost();
+    // 磁盘上的配置是手改的 JSON：拼错一个字母不该等于关掉播报。
+    const world = makeWorld(client, LOCKFILE, { voiceLevel: 'norml' as never });
+    started.push(world);
+    await world.start(host);
+
+    client.session = { phase: 'InProgress', gameData: { gameMode: 'CLASSIC', queue: { id: 420 }, gameId: 9102 } };
+    await vi.advanceTimersByTimeAsync(1000);
+
+    expect(eventsOf(host, MOMENT_EVENT)).toHaveLength(1);
+  });
+
+  it('off 连赛前那两句也不说：关掉的是整个说话层，不只是局内', async () => {
+    const client = new FakeClient();
+    client.session = ARAM_SESSION;
+    client.champSelect = ARAM_SELECT;
+    const host = makeHost();
+    const world = makeWorld(client, LOCKFILE, { voiceLevel: 'off' });
+    started.push(world);
+    await world.start(host);
+
+    // 赛前的闸门建在「进局」之前，曾经不带档位——那样 off 只是把局内说哑，赛前照样开口。
+    expect(eventsOf(host, MOMENT_EVENT)).toHaveLength(0);
+    // 明细与 `coach.advice` 照旧：静音的是「主动开口」，不是「你来查」。
+    expect(eventsOf(host, ADVICE_EVENT).length).toBeGreaterThan(0);
   });
 });
 
@@ -1673,5 +2380,708 @@ describe('三选一推送节流', () => {
     const events = augmentEvents(host);
     expect(events).toHaveLength(2);
     expect(events[1].meta).toMatchObject({ candidates: ['ARAM_BluntForce', 'EscapePlan'] });
+  });
+});
+
+// ── 乱斗：赛前一句、局内四类、通道坏了要写出来（AR2 / AR5 / AR9） ─────────────
+
+function aramInGameSession() {
+  return { phase: 'InProgress', gameData: { gameMode: 'ARAM', gameId: 6001, queue: { id: 450, name: '极地大乱斗' } } };
+}
+
+/** 只答 `eventdata`、`playerlist` 与 `allgamedata` 的局内接口；事件列表可以随测试变。 */
+function aramLcd(events: () => unknown[]) {
+  return new LcdClient({
+    get: async (path: string) => {
+      if (path.endsWith('eventdata')) return { Events: events() };
+      if (path.endsWith('playerlist')) {
+        return [
+          { summonerName: 'me', championName: '劫', team: 'ORDER', isDead: false },
+          { summonerName: 'mate', championName: '亚索', team: 'ORDER', isDead: false },
+        ];
+      }
+      if (path.endsWith('activeplayername')) return 'me';
+      if (path.endsWith('allgamedata')) return { gameData: { gameTime: 300, mapName: 'Map12' } };
+      throw new Error(`${path} answered 404`);
+    },
+  });
+}
+
+describe('乱斗线', () => {
+  it('bench 到了说一句人话，而不是只推一份明细（AR2）', async () => {
+    const client = new FakeClient();
+    client.session = ARAM_SESSION;
+    client.champSelect = ARAM_SELECT;
+    const host = makeHost();
+    const world = makeWorld(client);
+    started.push(world);
+    await world.start(host);
+
+    const texts = eventsOf(host, MOMENT_EVENT).map((event) => String(event.text));
+    expect(texts).toContain('可用里 亚索 比你现在的 劫 名次高 9 位。');
+  });
+
+  it('局内三杀说一次，读多少拍都不重复（AR5）', async () => {
+    vi.useFakeTimers();
+    const client = new FakeClient();
+    client.session = aramInGameSession();
+    // 连杀从 `ChampionKill` 自己数：`Multikill` 实测不带击杀者（V8），归因不了就不该用它说话。
+    const events = [
+      { EventID: 11, EventName: 'ChampionKill', EventTime: 240, KillerName: 'me', VictimName: 'foe1' },
+      { EventID: 12, EventName: 'ChampionKill', EventTime: 246, KillerName: 'me', VictimName: 'foe2' },
+      { EventID: 13, EventName: 'ChampionKill', EventTime: 252, KillerName: 'me', VictimName: 'foe3' },
+    ];
+    const host = makeHost();
+    const world = makeWorld(client, LOCKFILE, {}, undefined, { lcd: aramLcd(() => events) });
+    started.push(world);
+    await world.start(host);
+
+    const texts = () => eventsOf(host, MOMENT_EVENT).map((event) => String(event.text));
+    expect(texts()).toContain('三杀，漂亮（04:12）。');
+
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(texts().filter((text) => text.includes('三杀'))).toHaveLength(1);
+  });
+
+  it('eventdata 一直不应答时写进 coach_health，而不是沉默得像不想说话（AR9）', async () => {
+    vi.useFakeTimers();
+    const client = new FakeClient();
+    client.session = aramInGameSession();
+    const host = makeHost();
+    // 默认的局内接口不可用：这正是 V8 不过时的形态。
+    const world = makeWorld(client);
+    started.push(world);
+    await world.start(host);
+
+    await vi.advanceTimersByTimeAsync(3000);
+    const health = await toolText(world, 'coach_health');
+    expect(health).toContain('局内播报：');
+    expect(health).toContain('退避 30 秒');
+  });
+});
+
+// ── 峡谷线（SR3 / SR4） ────────────────────────────────────────────────
+
+function riftInGameSession() {
+  return { phase: 'InProgress', gameData: { gameMode: 'CLASSIC', gameId: 6101, queue: { id: 420, name: 'Ranked Solo/Duo' } } };
+}
+
+/** 只答 `eventdata`、`playerlist` 与 `activeplayername` 的局内接口。 */
+function riftLcd(events: () => unknown[]) {
+  return new LcdClient({
+    get: async (path: string) => {
+      if (path.endsWith('eventdata')) return { Events: events() };
+      if (path.endsWith('playerlist')) {
+        return [
+          { summonerName: 'me', championName: '劫', team: 'ORDER', isDead: false },
+          { summonerName: 'mate', championName: '亚索', team: 'ORDER', isDead: false },
+        ];
+      }
+      if (path.endsWith('activeplayername')) return 'me';
+      throw new Error(`${path} answered 404`);
+    },
+  });
+}
+
+describe('峡谷线', () => {
+  it('局内一血说一句，归因到自己（SR3）', async () => {
+    vi.useFakeTimers();
+    const client = new FakeClient();
+    client.session = riftInGameSession();
+    const events = [
+      { EventID: 1, EventName: 'GameStart', EventTime: 5 },
+      { EventID: 2, EventName: 'ChampionKill', EventTime: 161, KillerName: 'me', VictimName: 'foe1' },
+    ];
+    const host = makeHost();
+    const world = makeWorld(client, LOCKFILE, {}, undefined, { lcd: riftLcd(() => events) });
+    started.push(world);
+    await world.start(host);
+
+    const texts = eventsOf(host, MOMENT_EVENT).map((event) => String(event.text));
+    expect(texts).toContain('一血，你拿的（02:41）。');
+    // 载入窗口不开口：进局那句要等 InProgress，`GameStart` 时一句话都没有。
+    expect(texts.filter((text) => text.includes('一血'))).toHaveLength(1);
+  });
+
+  it('大龙出生不再按时钟报时：没被拿就没有大龙那句话（SR4 撤回）', async () => {
+    vi.useFakeTimers();
+    const client = new FakeClient();
+    client.session = riftInGameSession();
+    const events = [
+      { EventID: 1, EventName: 'GameStart', EventTime: 5 },
+      { EventID: 9, EventName: 'TurretKilled', EventTime: 1200, TurretKilled: 'Turret_T1_C_02_A' },
+    ];
+    const host = makeHost();
+    const world = makeWorld(client, LOCKFILE, {}, undefined, { lcd: riftLcd(() => events) });
+    started.push(world);
+    await world.start(host);
+
+    const texts = () => eventsOf(host, MOMENT_EVENT).map((event) => String(event.text));
+    expect(texts()).toContain('己方推掉二塔（20:00）。');
+    expect(texts().some((text) => text.includes('大龙已出'))).toBe(false);
+  });
+
+  it('coach_health 用同一句话报告峡谷局内通道的状态', async () => {
+    vi.useFakeTimers();
+    const client = new FakeClient();
+    client.session = riftInGameSession();
+    const host = makeHost();
+    const world = makeWorld(client, LOCKFILE, {}, undefined, {
+      lcd: riftLcd(() => [{ EventID: 1, EventName: 'GameStart', EventTime: 5 }]),
+    });
+    started.push(world);
+    await world.start(host);
+
+    const health = await toolText(world, 'coach_health');
+    expect(health).toContain('局内播报：在听（峡谷，每拍读 eventdata）');
+  });
+});
+
+// ── 野区计时已撤回（原 SR5，2026-11-30 移除）─────────────────────────────
+
+describe('野区计时不再存在', () => {
+  it('coach_live 不带任何刷新时间，coach_health 也不再报计时状态', async () => {
+    vi.useFakeTimers();
+    const client = new FakeClient();
+    client.session = riftInGameSession();
+    const events = [
+      { EventID: 1, EventName: 'GameStart', EventTime: 5 },
+      { EventID: 2, EventName: 'DragonKill', EventTime: 300, DragonType: 'Fire', KillerName: 'me' },
+      { EventID: 3, EventName: 'BaronKill', EventTime: 1500, KillerName: 'me' },
+    ];
+    const world = makeWorld(client, LOCKFILE, {}, undefined, { lcd: riftLcd(() => events) });
+    started.push(world);
+    await world.start(makeHost());
+
+    const text = await toolText(world, 'coach_live');
+    expect(text).not.toContain('资源计时');
+    expect(text).not.toContain('预计');
+    expect(text).not.toContain('推算');
+    // 已发生的事件仍然给：撤回的是「下一次几点刷」，不是战报。
+    expect(text).toContain('小龙');
+
+    const health = await toolText(world, 'coach_health');
+    expect(health).not.toContain('野区计时');
+    expect(health).not.toContain('规则表');
+  });
+});
+
+/**
+ * 话术人格化（`SH10` / `SH11`，设计文档 §13）。
+ *
+ * 这里验的是「接口真的接上了」：环境提示词的变量表与模板一致、口吻真的改得到正文、
+ * 话术包坏了会被说出来。措辞本身在 `tests/voice-profile.test.ts` 里逐条验证。
+ */
+describe('话术人格化（SH10 / SH11）', () => {
+  /** 设置页的两条路径都走 `webUi().invoke`；声明里它是可选的，测试里必须有。 */
+  const invoke = async (world: CoachWorld, panel: string, method: string, args: unknown[] = []): Promise<Record<string, unknown>> => {
+    const call = world.webUi().invoke;
+    if (!call) throw new Error('这个 World 没有声明 invoke');
+    return (await call(panel, method, args)) as Record<string, unknown>;
+  };
+
+  it('环境提示词的变量只有档位与口吻，没有每一拍都在变的实时状态', () => {
+    const world = makeWorld(new FakeClient());
+    started.push(world);
+    const vars = world.envPromptVars();
+    expect(vars.botName).toBe('Coo');
+    expect(vars.voiceProfile).toContain('教练');
+    expect(vars.riftLevel).toBeTruthy();
+    expect(vars.aramLevel).toBeTruthy();
+    expect(vars.tftLevel).toBeTruthy();
+    expect(Object.keys(vars).sort()).toEqual(['aramLevel', 'botName', 'riftLevel', 'tftLevel', 'voiceProfile']);
+  });
+
+  it('声明了 envPrompt 模板，路径指向包内那份，变量表与运行时一一对应', () => {
+    const world = makeWorld(new FakeClient());
+    started.push(world);
+    const env = (world.webUi().promptDocs ?? []).find((doc) => doc.role === 'envPrompt');
+    expect(env).toBeTruthy();
+    if (!env) return;
+    expect(env.key).toBe('worlds.coach.envPrompt');
+    expect(env.path.endsWith('ENV_PROMPT.md')).toBe(true);
+    const template = readFileSync(env.path, 'utf8');
+    expect(template).toContain('{{voiceProfile}}');
+    expect((env.vars ?? []).map((item) => item.name).sort()).toEqual(Object.keys(world.envPromptVars()).sort());
+  });
+
+  it('默认口吻不加参考行：正文与改动前逐字相同', async () => {
+    vi.useFakeTimers();
+    const client = new FakeClient();
+    client.session = riftInGameSession();
+    const events = [
+      { EventID: 1, EventName: 'GameStart', EventTime: 5 },
+      { EventID: 2, EventName: 'ChampionKill', EventTime: 161, KillerName: 'me', VictimName: 'foe1' },
+    ];
+    const host = makeHost();
+    const world = makeWorld(client, LOCKFILE, {}, undefined, { lcd: riftLcd(() => events) });
+    started.push(world);
+    await world.start(host);
+
+    const line = eventsOf(host, MOMENT_EVENT)
+      .map((event) => String(event.text))
+      .find((text) => text.includes('一血'));
+    expect(line).toBe('一血，你拿的（02:41）。');
+  });
+
+  it('换口吻：同一事实多出一行参考，事实行一字不变', async () => {
+    vi.useFakeTimers();
+    const client = new FakeClient();
+    client.session = riftInGameSession();
+    const events = [
+      { EventID: 1, EventName: 'GameStart', EventTime: 5 },
+      { EventID: 2, EventName: 'ChampionKill', EventTime: 161, KillerName: 'me', VictimName: 'foe1' },
+    ];
+    const host = makeHost();
+    const world = makeWorld(client, LOCKFILE, { voiceProfile: 'teammate' }, undefined, { lcd: riftLcd(() => events) });
+    started.push(world);
+    await world.start(host);
+
+    const line = eventsOf(host, MOMENT_EVENT)
+      .map((event) => String(event.text))
+      .find((text) => text.includes('一血'));
+    expect(line).toBe('一血，你拿的（02:41）。\n可参考这样说：一血，你拿的（02:41），这波咱们赚了。');
+    // 档位也随事件走：这一条是 highlight，照说档（choice / milestone）才没有参考行。
+    const meta = eventsOf(host, MOMENT_EVENT).find((event) => String(event.text).includes('一血'))?.meta as Record<string, unknown>;
+    expect(meta.speech).toBe('fact');
+  });
+
+  it('自定义话术包：从部署目录读，读到就用', async () => {
+    vi.useFakeTimers();
+    const dir = mkdtempSync(join(tmpdir(), 'coach-voice-'));
+    writeFileSync(join(dir, 'my-voice.json'), JSON.stringify({ rules: { 'rift.highlight.ours': '{fact}，这波我记下了。' } }), 'utf8');
+    const client = new FakeClient();
+    client.session = riftInGameSession();
+    const events = [
+      { EventID: 1, EventName: 'GameStart', EventTime: 5 },
+      { EventID: 2, EventName: 'ChampionKill', EventTime: 161, KillerName: 'me', VictimName: 'foe1' },
+    ];
+    const host = makeHost();
+    const world = makeWorld(
+      client,
+      LOCKFILE,
+      { voiceProfile: 'custom', voicePack: 'my-voice.json' },
+      undefined,
+      { lcd: riftLcd(() => events), botDir: dir },
+    );
+    started.push(world);
+    await world.start(host);
+
+    const line = eventsOf(host, MOMENT_EVENT)
+      .map((event) => String(event.text))
+      .find((text) => text.includes('一血'));
+    expect(line).toBe('一血，你拿的（02:41）。\n可参考这样说：一血，你拿的（02:41），这波我记下了。');
+  });
+
+  it('话术包读不到：回退教练口吻，设置页写明原因，不静默', async () => {
+    vi.useFakeTimers();
+    const client = new FakeClient();
+    client.session = riftInGameSession();
+    const events = [
+      { EventID: 1, EventName: 'GameStart', EventTime: 5 },
+      { EventID: 2, EventName: 'ChampionKill', EventTime: 161, KillerName: 'me', VictimName: 'foe1' },
+    ];
+    const host = makeHost();
+    const world = makeWorld(client, LOCKFILE, { voiceProfile: 'custom' }, undefined, { lcd: riftLcd(() => events) });
+    started.push(world);
+    await world.start(host);
+
+    const line = eventsOf(host, MOMENT_EVENT)
+      .map((event) => String(event.text))
+      .find((text) => text.includes('一血'));
+    expect(line).toBe('一血，你拿的（02:41）。');
+
+    const snapshot = await invoke(world, 'config', 'read');
+    expect(String(snapshot.voiceProfile)).toBe('custom');
+    expect(String(snapshot.voiceProfileNote)).toContain('读不到');
+    expect(String(snapshot.voiceProfileNote)).toContain('回退');
+  });
+
+  it('设置页写口吻：合法值写进去，非法值与带路径的包名被点名丢掉', async () => {
+    const world = makeWorld(new FakeClient());
+    started.push(world);
+    await world.start(makeHost());
+
+    const saved = await invoke(world, 'config', 'save', [{ voiceProfile: 'tablemate', voicePack: 'mine.json' }]);
+    expect(saved.dropped).toEqual([]);
+    expect(configOf(world).voiceProfile).toBe('tablemate');
+    expect(configOf(world).voicePack).toBe('mine.json');
+
+    const bad = await invoke(world, 'config', 'save', [{ voiceProfile: 'teammate!', voicePack: '../escape.json' }]);
+    expect((bad.dropped as string[]).sort()).toEqual(['voicePack', 'voiceProfile']);
+    expect(configOf(world).voiceProfile).toBe('tablemate');
+
+    // `.` / `..` 在保存侧也拒绝：不能保存成功、读回来却悄悄变成默认文件名。
+    const dots = await invoke(world, 'config', 'save', [{ voicePack: '..' }]);
+    expect(dots.dropped).toEqual(['voicePack']);
+    expect(configOf(world).voicePack).toBe('mine.json');
+  });
+});
+
+/**
+ * 运行日志（`SH12`）：页面下方那块滚动区。
+ *
+ * 验三件事：真的有人在往里写、序号单调（页面靠它增量追加）、时刻是这台机器时区的 `HH:MM:SS`。
+ * 具体措辞不逐字断言——那份日志是给人排查用的，不是给测试用的。
+ */
+describe('运行日志（SH12）', () => {
+  const readLog = async (world: CoachWorld): Promise<{ rows: Array<{ seq: number; at: string; tone: string; text: string }>; seq: number }> => {
+    const invoke = world.webUi().invoke;
+    if (!invoke) throw new Error('这个 World 没有数据面');
+    const status = (await invoke('status', 'status', [])) as Record<string, unknown>;
+    return {
+      rows: (status.log ?? []) as Array<{ seq: number; at: string; tone: string; text: string }>,
+      seq: Number(status.logSeq ?? 0),
+    };
+  };
+
+  it('启动与每一次播报都进日志，序号递增，时刻是 HH:MM:SS', async () => {
+    vi.useFakeTimers();
+    const client = new FakeClient();
+    const world = makeWorld(client);
+    started.push(world);
+    await world.start(makeHost());
+
+    const before = await readLog(world);
+    expect(before.seq).toBeGreaterThan(0);
+    expect(before.rows[0].text).toContain('World 启动');
+
+    client.session = { phase: 'InProgress', gameData: { gameMode: 'CLASSIC', queue: { id: 420 }, gameId: 9011 } };
+    await vi.advanceTimersByTimeAsync(1000);
+
+    const after = await readLog(world);
+    const fresh = after.rows.filter((row) => row.seq > before.seq);
+    expect(fresh.some((row) => row.text.startsWith('播报 rift/milestone'))).toBe(true);
+    // 序号严格递增：页面按它判断「哪些是新的」，重复或回退都会漏行。
+    for (let i = 1; i < after.rows.length; i += 1) expect(after.rows[i].seq).toBeGreaterThan(after.rows[i - 1].seq);
+    for (const row of after.rows) expect(row.at).toMatch(/^\d{2}:\d{2}:\d{2}$/);
+  });
+
+  it('云顶日志说 ChoiceCount=0 时，说明写的是「客户端没给候选」，不是「这一档不给」', async () => {
+    const facts: TftLogFacts = {
+      at: new Date().toISOString(),
+      firstAt: null,
+      lobbyState: 'ingame',
+      phase: 'combat',
+      queueId: 6080,
+      queueName: '自然之力 恭喜发财 (BETA)',
+      afkCheck: false,
+      afkAt: null,
+      choiceCount: 0,
+      choiceAt: null,
+      choiceEvent: '',
+      ageMs: 1000,
+    };
+    const world = makeWorld(new FakeClient(), LOCKFILE, {}, undefined, {
+      presence: async () => ({ client: true, lol: true, tft: true, game: false }),
+      tftLog: () => facts,
+    });
+    started.push(world);
+    await world.start(makeHost());
+
+    const invoke = world.webUi().invoke;
+    if (!invoke) throw new Error('这个 World 没有数据面');
+    const status = (await invoke('status', 'status', [])) as Record<string, unknown>;
+    const note = String((status.tft as Record<string, unknown>)?.voiceNote ?? '');
+    expect(note).toContain('ChoiceCount=0');
+    expect(note).toContain('客户端日志');
+    expect(note).not.toContain('这一档');
+  });
+});
+
+// ── SH13–SH16：流水、账本、内存态、知识包 ─────────────────────────────
+
+/** 十人名单：ARAM 的团灭与「我方击杀」都要五人齐。 */
+function tenPlayers(meName = 'me') {
+  const ours = [
+    { summonerName: meName, championName: '劫', team: 'ORDER', isDead: false, scores: { kills: 2 } },
+    { summonerName: 'mate1', championName: '亚索', team: 'ORDER', isDead: false, scores: { kills: 1 } },
+    { summonerName: 'mate2', championName: '墨菲特', team: 'ORDER', isDead: false, scores: { kills: 0 } },
+    { summonerName: 'mate3', championName: '安妮', team: 'ORDER', isDead: false, scores: { kills: 0 } },
+    { summonerName: 'mate4', championName: '纳亚菲利', team: 'ORDER', isDead: false, scores: { kills: 0 } },
+  ];
+  const theirs = ['x', 'y', 'z', 'w', 'v'].map((name) => ({
+    summonerName: name,
+    championName: '盖伦',
+    team: 'CHAOS',
+    isDead: false,
+    scores: { kills: 0 },
+  }));
+  return [...ours, ...theirs];
+}
+
+describe('SH13–SH16：流水、账本、内存态、知识包', () => {
+  it('coach_events 记下局内事件，并标出哪条真播报了', async () => {
+    vi.useFakeTimers();
+    const client = new FakeClient();
+    client.session = { phase: 'InProgress', gameData: { gameMode: 'ARAM', gameId: 7001, queue: { id: 450, name: '极地大乱斗' } } };
+    const lcd = new LcdClient({
+      get: async (path: string) => {
+        if (path.endsWith('eventdata')) {
+          return {
+            Events: [
+              { EventID: 1, EventName: 'ChampionKill', EventTime: 120, KillerName: 'me', VictimName: 'x' },
+              { EventID: 2, EventName: 'ChampionKill', EventTime: 125, KillerName: 'me', VictimName: 'y' },
+              { EventID: 3, EventName: 'ChampionKill', EventTime: 130, KillerName: 'me', VictimName: 'z' },
+            ],
+          };
+        }
+        if (path.endsWith('playerlist')) return tenPlayers();
+        if (path.endsWith('activeplayername')) return 'me';
+        if (path.endsWith('allgamedata')) return { gameData: { gameTime: 130 } };
+        throw new Error(`${path} answered 404`);
+      },
+    });
+    const world = makeWorld(client, LOCKFILE, {}, undefined, { lcd });
+    started.push(world);
+    await world.start(makeHost());
+    await vi.advanceTimersByTimeAsync(1000);
+
+    const text = await toolText(world, 'coach_events');
+    // 归因到人：不写「三杀」，写「你 击杀 对面的盖伦」——时间轴上没有主语等于没说。
+    expect(text).toContain('你 击杀 对面的盖伦');
+    expect(text).toContain('02:00 你 击杀 对面的盖伦');
+    expect(text).toContain('（已播报）');
+
+    // 按类型筛：进局那条在 phase 类里，不会混进击杀。
+    expect(await toolText(world, 'coach_events', { kind: 'phase' })).toContain('进入对局');
+  });
+
+  it('还没进局时 coach_events 说没有流水，不编历史', async () => {
+    const world = makeWorld(new FakeClient());
+    started.push(world);
+    await world.start(makeHost());
+    expect(await toolText(world, 'coach_events')).toContain('这一局还没有流水');
+  });
+
+  it('流水满 200 条后，同名阶段第二次出现仍然记得住（去重键不用 size）', async () => {
+    vi.useFakeTimers();
+    const client = new FakeClient();
+    client.session = { phase: 'Lobby' };
+    const world = makeWorld(client);
+    started.push(world);
+    await world.start(makeHost());
+    await vi.advanceTimersByTimeAsync(1000); // 第一拍只记基线，`lastPhase` 从大厅起算。
+
+    // 把流水填到上限：旧实现拿 `history.size` 当去重键，满了之后恒等于 200，同名阶段会撞键。
+    const history = (world as unknown as { history: { add(entry: Record<string, unknown>): unknown } }).history;
+    for (let i = 0; i < 200; i += 1) {
+      history.add({ key: `filler:${i}`, kind: 'event', at: '00:00', label: '填充', importance: 1, eventType: 'filler' });
+    }
+
+    client.session = { phase: 'None' };
+    await vi.advanceTimersByTimeAsync(1000);
+    client.session = { phase: 'Lobby' };
+    await vi.advanceTimersByTimeAsync(1000);
+    // 第二次往返：旧实现两次「大厅」的键都是 `phase:Lobby:200`，第二条会被 `seen` 吞掉。
+    client.session = { phase: 'None' };
+    await vi.advanceTimersByTimeAsync(1000);
+    client.session = { phase: 'Lobby' };
+    await vi.advanceTimersByTimeAsync(1000);
+
+    const phases = await toolText(world, 'coach_events', { kind: 'phase' });
+    expect(phases.match(/阶段变为「大厅」/g)).toHaveLength(2);
+    expect(phases.match(/阶段变为「空闲」/g)).toHaveLength(2);
+  });
+
+  it('coach_transient 按对局钟算「多久没变」，第二拍才给秒数', async () => {
+    const client = new FakeClient();
+    client.session = { phase: 'InProgress', gameData: { gameMode: 'ARAM', gameId: 7002, queue: { id: 450, name: '极地大乱斗' } } };
+    let gameTime = 300;
+    const lcd = new LcdClient({
+      get: async (path: string) => {
+        if (path.endsWith('allgamedata')) return { gameData: { gameTime } };
+        if (path.endsWith('activeplayer')) return { summonerName: 'me', currentGold: 900, level: 9 };
+        if (path.endsWith('playerlist')) return tenPlayers();
+        if (path.endsWith('activeplayername')) return 'me';
+        if (path.endsWith('eventdata')) return { Events: [{ EventID: 1, EventName: 'DragonKill', EventTime: 200, DragonType: 'Fire' }] };
+        throw new Error(`${path} answered 404`);
+      },
+    });
+    const world = makeWorld(client, LOCKFILE, {}, undefined, { lcd });
+    started.push(world);
+    await world.start(makeHost());
+
+    const first = await toolText(world, 'coach_transient');
+    expect(first).toContain('本局内存态（对局 05:00');
+    expect(first).toContain('这一拍只记了基线');
+    expect(first).toContain('我方击杀 3');
+
+    gameTime = 360;
+    const second = await toolText(world, 'coach_transient');
+    expect(second).toContain('金币 900：05:00 之后没变（已 60 秒）');
+    expect(second).toContain('上一条是 小龙（火）（03:20），之后过了 2 分 40 秒');
+    // 合规口径必须写在回执里：只说数据新旧。
+    expect(second).toContain('不推断人在做什么');
+  });
+
+  it('coach_ledger_read 在没有账本时说「还没有」，不是报错', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'coach-ledger-'));
+    const world = makeWorld(new FakeClient(), LOCKFILE, {}, undefined, { ledgerFile: join(dir, 'ledger.jsonl') });
+    started.push(world);
+    await world.start(makeHost());
+    const text = await toolText(world, 'coach_ledger_read');
+    expect(text).toContain('账本里还没有对局摘要');
+  });
+
+  it('一局打完自动入账，重启后同一局不会再记一条', async () => {
+    vi.useFakeTimers();
+    const dir = mkdtempSync(join(tmpdir(), 'coach-ledger-'));
+    const ledgerFile = join(dir, 'ledger.jsonl');
+    const events = () => [{ EventID: 99, EventName: 'GameEnd', EventTime: 1574, Result: 'Win' }];
+
+    const run = async () => {
+      const client = new FakeClient();
+      client.session = { phase: 'InProgress', gameData: { gameMode: 'ARAM', gameId: 9200, queue: { id: 450, name: '极地大乱斗' } } };
+      const world = makeWorld(client, LOCKFILE, {}, undefined, { lcd: aramLcd(events), ledgerFile });
+      started.push(world);
+      await world.start(makeHost());
+      await vi.advanceTimersByTimeAsync(1000);
+      client.session = { phase: 'EndOfGame', gameData: { queue: { id: 450 } } };
+      await vi.advanceTimersByTimeAsync(3000);
+      return world;
+    };
+
+    const first = await run();
+    const text = await toolText(first, 'coach_ledger_read');
+    expect(text).toContain('对局摘要 1 条');
+    expect(text).toContain('1 胜');
+    const lines = readFileSync(ledgerFile, 'utf8').trim().split(/\r?\n/);
+    expect(lines).toHaveLength(1);
+    expect(JSON.parse(lines[0])).toMatchObject({ gameId: 9200, queueKind: 'aram', outcome: 'win' });
+
+    const second = await run();
+    expect(readFileSync(ledgerFile, 'utf8').trim().split(/\r?\n/)).toHaveLength(1);
+    expect(await toolText(second, 'coach_ledger_read')).toContain('对局摘要 1 条');
+  });
+
+  it('coach_knowledge 没放包就说没部署，放了就查得到', async () => {
+    const empty = makeWorld(new FakeClient(), LOCKFILE, {}, undefined, { botDir: join(tmpdir(), 'coach-no-such-botdir') });
+    started.push(empty);
+    await empty.start(makeHost());
+    const missing = await toolText(empty, 'coach_knowledge', { query: '劫' });
+    expect(missing).toContain('知识包没部署');
+    expect(missing).toContain('不联网');
+
+    const dir = mkdtempSync(join(tmpdir(), 'coach-knowledge-'));
+    writeFileSync(
+      join(dir, 'coach-knowledge.json'),
+      JSON.stringify({
+        version: 1,
+        patch: '26.23',
+        updatedAt: '2026-11-30',
+        champions: [{ name: '劫', alias: 'Zed', counters: ['被稳定控制链锁住时输出窗口会断'] }],
+        augments: [],
+      }),
+      'utf8',
+    );
+    const world = makeWorld(new FakeClient(), LOCKFILE, {}, undefined, { botDir: dir });
+    started.push(world);
+    await world.start(makeHost());
+    const hit = await toolText(world, 'coach_knowledge', { query: 'zed' });
+    expect(hit).toContain('版本 26.23');
+    expect(hit).toContain('【英雄】劫（Zed）');
+    expect(hit).toContain('克制：被稳定控制链锁住时输出窗口会断');
+    expect(await toolText(world, 'coach_knowledge', { query: '不存在的英雄' })).toContain('查不到就说查不到');
+  });
+});
+
+// ── 轮询两档 + 退避（SR9）────────────────────────────────────────────
+
+describe('轮询两档与退避', () => {
+  const SESSION = '/lol-gameflow/v1/session';
+
+  it('大厅里按待机档排拍，进局后回到对局档', async () => {
+    vi.useFakeTimers();
+    const client = new FakeClient();
+    const world = makeWorld(client, LOCKFILE, { pollSeconds: 1, idlePollSeconds: 5 });
+    started.push(world);
+    await world.start(makeHost());
+
+    // 大厅：5 秒一拍。4 秒里不该有第二拍。
+    const before = client.count(SESSION);
+    await vi.advanceTimersByTimeAsync(4000);
+    expect(client.count(SESSION)).toBe(before);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(client.count(SESSION)).toBe(before + 1);
+
+    // 进局之后换成对局档：这一拍读到 InProgress，下一拍就只等 1 秒。
+    client.session = { phase: 'InProgress', gameData: { gameMode: 'ARAM', queue: { id: 450 } } };
+    await vi.advanceTimersByTimeAsync(5000);
+    const mid = client.count(SESSION);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(client.count(SESSION)).toBe(mid + 1);
+  });
+
+  it('客户端在跑却读不到：连错一次就退避，间隔翻倍而不是继续每秒撞墙', async () => {
+    vi.useFakeTimers();
+    const client = new FakeClient();
+    const world = makeWorld(client, LOCKFILE, { pollSeconds: 1, idlePollSeconds: 1 });
+    started.push(world);
+    await world.start(makeHost());
+
+    client.failSession = true;
+    await vi.advanceTimersByTimeAsync(1000); // 第 1 次失败 → 间隔 2 秒
+    expect(await toolText(world, 'coach_health')).toContain('连续 1 次读不到');
+    const afterFirst = client.count(SESSION);
+
+    await vi.advanceTimersByTimeAsync(1000); // 还差 1 秒，不该有拍
+    expect(client.count(SESSION)).toBe(afterFirst);
+    await vi.advanceTimersByTimeAsync(1000); // 第 2 次失败 → 间隔 4 秒
+    expect(client.count(SESSION)).toBe(afterFirst + 1);
+    expect(await toolText(world, 'coach_health')).toContain('连续 2 次读不到');
+
+    // 读通之后立刻回到基础间隔，不用等退避自己走完。
+    client.failSession = false;
+    await vi.advanceTimersByTimeAsync(4000);
+    const recovered = client.count(SESSION);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(client.count(SESSION)).toBe(recovered + 1);
+    expect(await toolText(world, 'coach_health')).toContain('待机，每 1 秒问一次');
+  });
+
+  it('客户端没开不算失败：不会退避，只按待机档慢慢找', async () => {
+    vi.useFakeTimers();
+    const client = new FakeClient();
+    const world = makeWorld(client, null, { pollSeconds: 1, idlePollSeconds: 4 });
+    started.push(world);
+    await world.start(makeHost());
+
+    await vi.advanceTimersByTimeAsync(20_000);
+    const health = await toolText(world, 'coach_health');
+    expect(health).toContain('轮询：客户端没开，每 4 秒问一次');
+    expect(health).not.toContain('退避');
+  });
+
+  it('health 里写明现在这一档与理由', async () => {
+    const client = new FakeClient();
+    client.session = { phase: 'ChampSelect', gameData: { gameMode: 'CLASSIC', queue: { id: 420 } } };
+    const world = makeWorld(client, LOCKFILE, { pollSeconds: 2, idlePollSeconds: 9 });
+    started.push(world);
+    await world.start(makeHost());
+    expect(await toolText(world, 'coach_health')).toContain('轮询：对局中，每 2 秒问一次');
+  });
+
+  it('设置页能改这两个键，越界落到夹子上，类型不对要点名', async () => {
+    const world = makeWorld(new FakeClient(), LOCKFILE, { pollSeconds: 1 });
+    started.push(world);
+    await world.start(makeHost());
+
+    const state = await panelCall<{ idlePollSeconds: number; backoffMaxSeconds: number; pollLine: string }>(
+      world,
+      'config',
+      'save',
+      [{ idlePollSeconds: 9999, backoffMaxSeconds: 1 }],
+    );
+    expect(state.idlePollSeconds).toBe(300);
+    expect(state.backoffMaxSeconds).toBe(30);
+    // 页面只印服务端算好的那一句，不自己推「阶段 → 档位」。
+    expect(state.pollLine).toContain('待机');
+
+    const bad = await panelCall<{ dropped: string[] }>(world, 'config', 'save', [
+      { idlePollSeconds: 'soon', backoffMaxSeconds: 'later' },
+    ]);
+    expect(bad.dropped).toEqual(['idlePollSeconds', 'backoffMaxSeconds']);
+    expect(configOf(world).idlePollSeconds).toBe(300);
   });
 });

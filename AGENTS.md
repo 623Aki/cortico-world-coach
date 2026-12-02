@@ -1,327 +1,42 @@
 # AGENTS.md — cortico-world-coach
 
-AI agent onboarding guide. Describes the project layout and architecture at a high level, and the rules
-every change must follow. Read this before touching code; the longer design rationale lives in the sibling
-docs (`../任务清单.md` for the ordered plan, `README.md` for the user-facing account).
+AI agent onboarding guide. **本文件只存项目规则**：怎么在这个仓库里工作（codegraph、
+构建与验证、框架升级、实机探测、任务状态维护）。**程序规则（程序逻辑：取数、判定、输出、
+行为不变量）在 [`docs/程序规则.md`](docs/程序规则.md)**，动代码前两边都要读。
+
+项目背景：这是 Coopanion 的一个 **Cortico World** 扩展，面向国服 WeGame 客户端，把 LoL / TFT
+的当前模式与队列、海克斯大乱斗三选一、阵容与局内数据告诉 Coo。范围与行为边界见程序规则文档。
 
 ---
 
-## What this is
+## 程序规则文档（`docs/程序规则.md`）
 
-A **Cortico World** — a plugin for the Coopanion agent (Coo). It tells Coo which League of Legends or
-Teamfight Tactics mode and queue the person is in right now, which three ARAM Mayhem (海克斯大乱斗)
-augments are on their screen, what the draft looks like, what the running match's own numbers are, and
-which TFT comps are strong right now. Scope is deliberately narrow: **the mainland China WeGame client
-only**. No screen capture, no game-memory reading. Exactly one write request exists
-(`ready-check/accept`, behind `autoAccept`, default off).
+程序规则承载 World 的实际行为与不可回退的约束：定时器与旁路读取、LCU 取数（含 404 规则）、
+模式归一化、播报层、ARAM 线、icreate 日志、外部数据源与来源行、全局规则、代码惯例。
+本文件不复制这些内容。
 
-A World is the unit Coopanion mounts. It exposes tools (called by the model), pushes events (called when
-state changes), and renders one page. This World contributes 7 tools and 5 events.
+- **何时读**：任何涉及行为、取数、判定、输出文案、合规口径或架构改动的活儿，先读那份文档。
+- **何时改**：程序逻辑或行为不变量变了（新增/改一个定时器、端点、状态机、话术来源、输出口径、
+  白名单等），同步改那份文档的对应小节；只改代码不改规则视为未完成。
+- **改完在这里记一行**：日期 + 改了哪条 + 对应任务，让下一次改动知道规则有更新。
+- **冲突口径**：工作方式以本文件为准，程序行为以 `docs/程序规则.md` 为准；per-mode 工作与设计
+  文档冲突时按 `docs/2026-11-26设计文档.md` §8.5 的约定处理。
 
----
-
-## Repository layout
-
-```
-cortico-world-coach/
-├── src/
-│   ├── index.ts            # package entry; re-exports the WorldDefinition and the public symbols
-│   ├── definition.ts       # WorldDefinition: id `coach`, label, defaults, create(), describe (7 tools / 5 events)
-│   ├── config.ts           # CoachConfigSection + coachDefaults; LOCKFILE_FALLBACKS, poll bounds
-│   ├── world.ts            # CoachWorld: the poll loop, the tools' handlers, the page, phase/augment/moment events
-│   ├── lcu.ts              # reach the client: credentials, GET, and the one POST (ready-check accept)
-│   ├── game.ts             # LoL client / TFT standalone / match process, via tasklist (OS-level, no client needed)
-│   ├── modes.ts            # phase / mode / queue normalization; QueueKind buckets; modeLineOf; SessionFacts → lines
-│   ├── queues.ts           # read + parse the queue catalogue (two endpoints), fetchQueueCatalog
-│   ├── icreate.ts          # decrypt + parse the icreate log (AES-128-CBC), event ids 631/693/694/696, roster
-│   ├── mayhem.ts           # the three-choice state machine: candidates → reroll → picked → cleared
-│   ├── augment-view.ts     # pure display layer: the three cards + both teams, 1-based slots
-│   ├── advice.ts           # pre-game routing by queueKind, advice text, per-game event key
-│   ├── recommend.ts        # R2: selectable pool (mine/bench/teammates), Rift structure, in-match strength
-│   ├── tft.ts              # TFT comp display: units/costs/traits, augment tiers, rank + queue labels
-│   ├── tft-pool.ts         # TFT pool calculator: configured sizes, optional shop odds, visible-only math
-│   ├── champselect.ts      # LCU champ-select session + subset-champion-list: picks / bans / positions / ARAM pool
-│   ├── gamestate.ts        # phase → in-game / settling / idle, and the one "the match just ended" predicate
-│   ├── tftclient.ts        # TFT standalone: whether it is in a match, from presence only (gameflow is empty)
-│   ├── tftlog.ts           # TFT UE log → facts; TftLogWatcher keeps an offset so only new bytes are read
-│   ├── champions.ts        # LCU champion-summary.json: id → name / alias / roles
-│   ├── lcd.ts              # Live Client Data (127.0.0.1:2999): four endpoints, estimate-aware text
-│   ├── format.ts           # slotLabel / percent / clock — the one place 0-based becomes 1-based
-│   ├── voice/
-│   │   ├── index.ts        # the speaking layer's public surface
-│   │   ├── moment.ts       # Moment: the one data shape for "there is something worth saying"
-│   │   ├── gate.ts         # VoiceGate: per-kind cooldown, dedupe, per-game cap, minimum silence
-│   │   └── speak.ts        # templates: one finished sentence per moment, no command words
-│   ├── sources/augments.ts # external data: gtimg augment table + 101 win-rate board
-│   ├── sources/aramhex.ts  # external data: aramhex hero board + hero × augment matrix (CC BY-NC 4.0)
-│   ├── sources/metatft.ts  # external data: metatft comps_stats / comps_data / comp_augment_tiers
-│   ├── sources/tft-static.ts # external data: CommunityDragon cdragon/tft (Chinese names, costs)
-│   ├── sources/allowlist.ts # the five outbound hosts; every request passes through assertAllowedUrl()
-│   └── tools.ts            # coachToolDecls(): the seven tools' declarations (descriptions in English)
-├── scripts/                # live-client probes + the contract check (see "Following a framework bump")
-├── tests/                  # vitest; one file per module, all with injectable fakes
-├── describe.json           # generated from the definition; regenerate with `npm run describe`
-├── dist/webui.js           # built client bundle for the World's page
-├── framework-pin.json      # framework version + contract this tree was last verified against
-├── tsconfig.json           # standalone; `cortico/*` → vendor/cortico/src/*
-├── vitest.config.ts        # same alias at run time
-├── LICENSE                 # AGPL-3.0 full text (project licence is AGPL-3.0-or-later)
-├── LICENSING.md            # project licence, MIT boundary of vendor/cortico, five data-source licences
-├── 合规边界.md              # per-capability allow / limit / forbid, with the Riot policy quotes
-└── 集成方案.md              # why this stays a host extension, and how framework bumps are detected
-```
-
-The `vendor/cortico/` and `node_modules/` entries are **directory junctions** into the Coopanion repo
-(the pinned framework and its toolchain). They are what makes `npm run typecheck` work with no install
-step. Do not treat them as ordinary folders and do not commit into them.
-
----
-
-## Timers and side channels
-
-`CoachWorld` runs two timers, started in `start(host)` and torn down in `stop()`:
-
-1. **Gameflow poll** (default every `pollSeconds`, clamped 1–30s). Reads
-   `/lol-gameflow/v1/session`, keeps a `SessionSnapshot` (`phase`, `gameMode`, `queueId`, `queueName`,
-   `queueKind`, `patch`), and pushes `coach.phase` once per stage change. The queue catalogue and the
-   game version are read **once per client launch**, not per tick — they only change when the client
-   restarts, and the catalogue is a few hundred KB.
-2. **Mayhem tail** (every 400ms, while a Mayhem game is in play). Tails the icreate log and pushes
-   `coach.augment` once per new set of three. The cards are on screen only ~5–6s, so this cannot ride on
-   the 2s gameflow poll. The tracker is **kept through settling** (so `coach_augments` still answers
-   "what did I pick" for the minute after the game) and dropped only back in the lobby, because net ids
-   are reassigned every game.
-
-Three more reads ride on the gameflow tick, and each is scoped to the stage that needs it:
-
-- **Game state** (every tick, no extra request in a normal game): `gamestate.ts` maps the phase to
-  `in-game` / `settling` / `idle`; leaving `in-game` pushes `coach.gameover` once. While settling it reads
-  `/lol-end-of-game/v1/state` once as corroboration (that endpoint is 404 in-game). Do **not** use
-  `gameData.gameTime` (absent on the mainland client) or icreate `646` (a periodic snapshot) as end signals.
-- **Champion select** (`ChampSelect` only): the champion table once per client, then
-  `/lol-champ-select/v1/session` **and** `/lol-lobby-team-builder/champ-select/v1/subset-champion-list`
-  each tick. The two ARAM lists stay side by side: `subsetChampionList` is this round's candidates,
-  `benchChampions` is the 可用 row you can swap to after picking. Dropping either one makes the report
-  disagree with the client's own screen — the bench was silently lost that way before.
-  `coach.advice` is pushed per stage: `candidates` when the subset arrives, `bench` when the bench arrives,
-  at most once each per match (key `gameId + stage`), plus an `open` push after `ADVICE_WAIT_MS` if neither
-  ever shows up. Changing champions does not re-push; leaving the stage clears the set.
-- **In-match** (nothing per tick): `coach_live` reads the Live Client Data API only when called, so a
-  2-second poll never becomes a 2-second LCD poll.
-- **Ready check** (only with `autoAccept` on): one timer at most, one accept per check. The trigger is the
-  **endpoint**, not the phase: `/lol-matchmaking/v1/ready-check` answering `state: InProgress` with
-  `playerResponse: None`. `phase === 'ReadyCheck'` is only the shortcut that skips that extra GET — the TFT
-  standalone client never reports that phase, so keying on it made auto-accept silently dead there. Leaving
-  the phase, switching the option off, or the client dropping cancels the timer. A failed accept is reported
-  once and never retried in a loop.
-- **TFT standalone** (every tick, one GET, only while its process is up and LoL is not in a match):
-  `/lol-chat/v1/me` → `lol.gameStatus`, judged by `tftclient.ts`. The client's own gameflow is empty
-  (measured: `phase` `None`, session/lobby/matchmaking/`lol-tft` all 404), so presence is the only signal.
-  Judge on `gameStatus` alone — back in the lobby the client still carries the previous match's
-  `queueId` / `gameMode` / `gameId`. A missing presence is reported as "cannot read the status".
-- **TFT log** (primary TFT channel, at most every 2s while its process is up): `TftLogWatcher` in
-  `tftlog.ts` keeps an **offset** and hands only the newly appended bytes to the same accumulator, so a
-  2 MB session log is not re-read twice a second. First read still establishes a baseline (whole file
-  under 8 MB, else the last 2 MB) because one-shot lines like `Setting ActiveQueueId` can sit anywhere;
-  a shrinking file (rotation / truncation / client restart) resets the accumulator; a trailing line
-  without `\n` is left for the next tick. Do not go back to `readTftFacts()` in the poll loop — it is
-  for one-shot probes only.
-- **TFT** (nothing per tick): `coach_tft_comps` and `coach_tft_pool` fetch only when called; the 24 MB
-  static file is loaded once and cached for 48 hours, and only when the set number is known.
-
-A poll tick **never throws outward**. A closed / restarting / slow client becomes a sentence in
-`coach_health`, never a failed World.
-
----
-
-## Reaching the client (`lcu.ts`)
-
-Everything is `GET` except one path, on `127.0.0.1`, at the port the client names, with
-`riot:<password>` basic auth and certificate verification off (it is the client's own cert). Timeout
-defaults to 1.5s.
-
-The single write request is `lcuPost` → `POST /lol-matchmaking/v1/ready-check/accept` (no body, 204 with
-an empty body). It is only reachable through `CoachDeps.post` and only when `autoAccept` is on. Do not add
-a second write path: the policy reasoning is in `合规边界.md`.
-
-Credentials are resolved in a strict fallback order, and **`tried` records every channel's outcome** for
-the health report:
-
-1. The configured lockfile path (if set), else the known install paths in `LOCKFILE_FALLBACKS`.
-2. A **non-empty** lockfile — a **0-byte lockfile is "no lockfile"**, not a parse failure. The WeGame
-   build ships 0-byte placeholders, so this is the normal state there.
-3. The client's command line, read via PowerShell `Get-CimInstance Win32_Process.CommandLine`. Two shapes:
-   `--app-port` / `--remoting-auth-token` (LoL client and overseas `TFT.exe`), and the mainland TFT
-   standalone's `-LeagueClientPort` / `-LeagueClientAuthToken` — same port as the LoL client, because it
-   reuses that LCU. This is the only channel that works on the WeGame build.
-
-Only process **arguments** are read — never memory, windows, or input. The password never appears in
-logs or reports.
-
-### The 404 rule (do not regress this)
-
-When the client is in the **idle lobby** (no active game), the mainland China client answers
-`/lol-gameflow/v1/session` with **HTTP 404**. That is a normal state, not an error. `lcuGet` rejects on
-`status >= 400` with an `LcuError` that now carries `statusCode`; `world.ts`'s `tick()` treats
-`LcuError.statusCode === 404` on the session path as `phase: 'None'` (idle), and treats every other
-status (and timeouts / connection failures) as a real error that clears the snapshot and reports through
-`coach_health`. **Do not turn a 404 on the session endpoint back into a hard error.**
-
----
-
-## Normalization rules (`modes.ts`)
-
-A value that is not in the tables is reported as **未识别**, never echoed. A field the client did not
-answer is reported as **客户端没给**, never as `0` or an empty name. These two rules are hard invariants
-across every tool and event.
-
-`QueueKind` is the routing bucket (coarser than the queue list — two queues share a kind when the same
-data source and advice apply to both). Classification order in `queueKindOf`:
-
-1. The id table (`QUEUE_KINDS`, ids checked against the client catalogue on 2026-11-25) — ids are stable
-   across languages/patches, names are not, so nothing matches on names for known queues.
-2. For unknown ids: Mayhem's name (it shares the ARAM `type`), then `type` regexes, then mode group, then
-   `other`.
-
-The phase table (`PHASES`) and mode table (`MODES`) map client strings to Chinese labels. `readSession`
-takes the mode from `gameData.queue.gameMode` / `.type` first — the top-level `gameData.gameMode` is
-**absent** on the measured client build, so do not rely on it.
-
-### Mode lines (`modeLineOf`)
-
-`queueKind` answers "which data and which advice apply"; `modeLineOf` answers "where is the person
-sitting" — `rift` / `aram` / `tft` / `none` (`modeLineDetail` adds `aram.classic` vs `aram.mayhem`).
-It is a **second layer on top**, not a replacement: `tft-other` still exists to tell 1130/1160 apart.
-
-Everything about pacing — sentence length, how often it may speak, how long the silence — is keyed on
-the mode line, not on `queueKind`. `arena` / `other` / anything new land on `none`, and `none` still
-speaks once: `MODE_LINE_NONE_NOTE` ("这个模式我没有数据…"). Silence in an unsupported mode reads as broken.
-
----
-
-## The speaking layer (`src/voice/`)
-
-`coach.moment` is the only event for "Coo says something on its own". The other four report **state
-changes** (`coach.phase` / `coach.augment` / `coach.advice` / `coach.gameover`); a Moment is "something
-happened in the match".
-
-- `moment.ts` — the shape: `id`, `line`, `kind`, `weight`, `side`, `text`, `facts`, `ask?`, `at`.
-  `text` is a finished sentence the model should say **as written**; `facts` carries the raw material
-  for rewrites and follow-up questions. Never merge the two — that is what made the old gameover line
-  read like a ledger.
-- `gate.ts` — one `VoiceGate` per game: per-kind cooldown, dedupe by `id`, a per-game cap, and a
-  minimum silence between *content* moments (rift 60s / aram 25s / tft 90s). `choice`, `milestone` and
-  `result` are event-shaped: no time gate, and `choice` may cut ahead because the ARAM window is 5–6s.
-- `speak.ts` — templates. ARAM gets one line with the answer in the first 8 characters; rift and TFT
-  get at most two; no command words (必须 / 快去 / 先别 / 应该 / 建议选 / 可以推).
-
-Three outlets, one wording: the event, the tail of `coach_live` ("刚才值得说的：…"), and the page
-timeline all read `this.moments`, which only `CoachWorld.speak()` writes.
-
-Rules:
-
-1. **Never push a moment outside `speak()`.** It is where the gate lives; bypassing it produces the
-   "same fact said twice" bug the gate exists to prevent.
-2. **Do not add a read tool to carry broadcasts.** A broadcast is something it says, not something you
-   query; another read tool just makes the model call it every 2 seconds.
-3. The gate is rebuilt only when a match **starts from outside** (`previous.kind !== 'in-game'`).
-   `Reconnect` still judges as in-game, so a dropped connection keeps the same gate and does not replay
-   the opening line. Do not key this on `gameId` alone — the client sometimes does not give one.
-4. A rejection from the gate is not a failure. Silence is part of the design; do not log it as an error
-   and do not retry the same moment.
-5. New templates go through `tests/voice.test.ts` first: forbidden-word assertions and the ≤40-character
-   bound are the guard rail, not a review habit.
-
----
-
-## The icreate log (`icreate.ts`)
-
-The ARAM Mayhem candidate list exists in no official interface. The mainland client's `icreate-sdk`
-writes game events to `%LOCALAPPDATA%\icreate-sdk\lol\iCreateLogs\main.log`, one AES-128-CBC line each.
-
-- Key derivation: `sha256('10014' + puuid)` hex, **first 16 characters taken as UTF-8 bytes** = key, IV
-  same as key. (`deriveKey`)
-- Events that matter: `693` (`astAugments[]`, candidates in card order), `694` (`dwAugmentIndex`, the
-  pick), `696` (all players' picks — **parsed but deliberately unused**), `631` (the roster — read for
-  the local player's own hero/rank only; it also carries the other nine players' PUUIDs, which must never
-  be parsed, stored or sent).
-- The log is a **cross-game global stream** — it contains TFT events too, so reads are filtered per game
-  and per net id. Net ids are **reassigned every game**, never cached across games.
-- `693` re-pushes the whole list on every reroll; identical repeats are dropped in `mayhem.ts`. A round
-  ends on an all-empty `693`, not on a timer. An offering older than 60s is reported as expired.
-
-`mayhem.ts` is the state machine over these events (`MayhemTracker`), and `world.ts` starts it while a
-Mayhem game is in play and keeps it through settling (`gamestate.ts` decides both).
-
----
-
-## External data (`sources/`)
-
-The **only** outbound network in this World, gated by `onlineTables` and funnelled through
-`sources/allowlist.ts` (`assertAllowedUrl`). Five hosts:
-
-- `game.gtimg.cn` — the augment table (`kiwi_augments.json`), keyed by `name_en` (matches `szAugmentName`).
-- `mlol.qt.qq.com` — the 101 win-rate board (`fuwen_aram_rune_rank_v2`), keyed by augment id.
-- `raw.githubusercontent.com` — `czgreat/aramhex-data` only: `latest.json`, `heroes.json`,
-  `hero_augments.json`. Per-champion board and champion × augment matrix, **CC BY-NC 4.0**, attributed in
-  every output.
-- `api-hc.metatft.com` — TFT `comps_stats`, `comps_data`, `comp_augment_tiers`. Augment **tiers only**;
-  TFT policy forbids showing augment win rates. Requires `Origin` / `Referer` headers.
-- `raw.communitydragon.org` — `cdragon/tft/zh_cn.json` only (24 MB; one set kept, cached 48h).
-
-No PUUID, summoner name or match id is ever sent — `tests/allowlist.test.ts` asserts both the host list and
-that the URLs carry no identifier. All of this is optional: with it the tools add names and rates, without
-it they say which table was not reached. An augment the table has not caught up with (measured:
-`Overextender`) is reported as **资料表未收录**, not approximated — new augments always land in the client
-before the table.
-
-Every output that quotes one of these ends with `sourceLine(...)` — URL + fetch time (+ licence). That is
-M6.1's requirement; do not drop it when adding a new data source.
-
----
-
-## Global rules (apply to every change)
-
-These are the invariants from `任务清单.md` §"全局规则" — read that section before starting:
-
-1. `GET` only, loopback address only. The only exception is the ready-check accept (`autoAccept`, default
-   off). Outbound traffic is limited to the five hosts in `sources/allowlist.ts`.
-2. Unknown mode / stage / queue → 未识别, never echo the raw value.
-3. Missing field → 客户端没给, never `0` or empty string.
-4. Tool descriptions in English, human-facing receipts in Chinese (repository convention).
-5. External data always carries its source and fetch time; staleness is stated, never silent.
-6. No screenshots, no memory reads; M4.6 OCR is the only exception and it is not being built.
-7. Advice is generated by the model from data at hand; the package ships no version-pinned "must-pick" list.
-8. No opponent board or pool tracking — Riot's TFT policy names scouting as a disallowed use. A pool
-   calculator may count only what the player can see, with opponent counts typed in.
-9. Augment win-rate display is a Riot-restricted item — the League Game Policy forbids it in any website,
-   application or overlay. Default posture is "mainland China, local, non-commercial"; `hideAugmentWinRates`
-   removes the rates and the ranks derived from them. Read `合规边界.md` before publishing.
-10. Display slots are 1-based. The log's indices stay 0-based; `format.ts` owns the only conversion.
-
-## Conventions specific to this codebase
-
-- **Chinese comments are normal** in this package — most explanatory comments and the `mayhem` sections
-  are written in Chinese. Match the existing style where you add to those areas; the top-of-file module
-  doc comments are English.
-- **Injectability over globals.** Every side effect — the HTTP GET, credential lookup, process check,
-  external fetch, the log read — is injectable through a `deps` object (see `CoachWorld`'s `CoachDeps`,
-  `AugmentSource`'s constructor, `readRunningProcesses`'s `run`). Tests replace these instead of hitting
-  a client or the network. Keep new I/O behind the same seam.
-- **Pure functions for anything assertable offline.** `modes.ts` (normalization), `lcu.ts` (parsing),
-  `icreate.ts` (decrypt/parse), `mayhem.ts` (state machine) are all pure and unit-tested. The polling
-  orchestration in `world.ts` is tested with a `FakeClient`, not a live one.
-- **Failure is a sentence, not a sentinel.** A source that fails reports "拿不到 + 原因"; it never
-  returns an empty array or `0` pretending to be data, and never caches an error as if it were a result.
-- **A World's settings are drawn by the World, not by the host.** The host's `ConfigGroup` machinery
-  (`bot.ts` `configGroups()`) only renders **bot / persona / provider** config; `worlds.<id>` has no form
-  of its own and `WorldDefinition` has no field for one. So each page ships its own `config` panel and
-  writes through `ctx.persist()`; the server validates every field rather than trusting the page. R1 once
-  assumed otherwise and the switches were unreachable until P4.
-- **Never hand `ui.fmt.clock()` a `toISOString()` value.** It slices characters 11–19 and deliberately
-  avoids `new Date()` so no offset creeps in — its contract is "the server already sent wall-clock time".
-  Format in `ctx.timezone` on the server (`clockLabel()`) and send a label; keep the UTC instant in its
-  own field for anything that parses it. Getting this wrong reads as a silent 8-hour error.
+| 日期 | 程序规则更新 |
+|---|---|
+| 2026-11-26 | 初始拆分：原本文件的程序逻辑章节（What this is / Repository layout / Timers / LCU / Normalization / Speaking / ARAM / icreate / External data / Global rules / Conventions）整体迁入 `docs/程序规则.md` |
+| 2026-11-27 | 局内通道从「乱斗专属」改为峡谷 + 乱斗共用（`syncLiveVoice`，名单按线取：乱斗每拍、峡谷一局一次）；新增峡谷线一节（`SR3`/`SR4`、0–10 分钟白名单、大龙出生 milestone、`InhibKilled` 入解析）；说话层补 `events.ts` 共用读法与 `voice.level` 档位（`SH6`）；新增野区计时一节（`SR5`、`objectiveRules` 默认空、版本只比前两段、巢虫 / 河蟹明说不给、可选 `objectiveCallout`） |
+| 2026-11-27 | 锻造器（铁砧）不参与推荐（`AR10`，三处入口 + 排序分母 + 三张全锻造器时整条不说）；`voice.level` 两个入口都做校验（拼错按 `normal`，不当成 `off`） |
+| 2026-11-27 | 设置页补全个性化项（`voiceLevel` + 三条线覆盖 + `objectiveRules` / `objectiveCallout` + `pollSeconds`）：档位文案与选项由服务端随快照下发、`voiceEffective` 服务端算、`save` 回 `dropped` 点名被拒的键、`pollSeconds` 保存即重排定时器；顺带修 `speakAramAdvice` 赛前闸门不读档位（`off` 曾只关掉局内） |
+| 2026-11-27 | 峡谷赛前从「没有可信胜率源」改为 101 分路榜（`SR2`，`sources/rift-rank.ts`，`lane` 必须大写、版本退档要写进 note），BP 给榜前五 + 我这一格的名次 + 两组「还没被禁」名单，不做自动禁选；新增 `SR8` 反作弊面一节（进程枚举降频 5s→20s、局内不加探针/覆盖层、掉线诊断顺序） |
+| 2026-11-28 | 赛后一页落地（`SH7` / `SR6`）：`coach.result` 一局推一次（与 `coach.gameover` 同一拍）、`coach_result` 回看；四段「结果 / 我 / 双方 / 一句」，伤害占比与伤转沿用 `eogDamage.ts` 口径（缺分母为 `null` 并写原因）；结算面板最多试 5 次、每次 2 秒，读到就冻住；顺带把赛前分路榜的编号从 `SR6` 校正为 `SR2`（§4.6/§12 的 `SR6` 一直是赛后明细） |
+| 2026-11-28 | 云顶线开口（`TF3`–`TF5` / `TF8`）：`src/voice/tft.ts` 从日志事实产 Moment（确认框 / 进局 + 问「走哪套」/ 首次选秀 + 问「几人口」/ 强化窗口，20 秒窗口去抖、`ChoiceCount=0` 不推、`quiet` 档不问），云顶闸门与会话同生命周期（会话建、进局重建、离开丢）；局末一页（`TF6` / `TF9`，`src/tfteog.ts`）读 `TFTEoGStats.json` 出「结果 / 我 / 对照 / 一句」，mtime 早于开局按上一局残留处理、名次缺就写「客户端没给」、对照只用已缓存的赛前榜；`coach_tft_comps` 在独立版改用日志队列（原先恒说「不是云顶队列」）、`coach_live` 用 `tftState` 判云顶；页面的时间轴改为运行日志，`moments` 仍随快照下发供巡检用 |
+| 2026-11-30 | 撤回野区计时（`SR5` 删除、`SR4` 仅留击杀后那句）：`objective-timer.ts` 与 `objectiveRules` / `objectiveCallout` 全部移除，大龙出生 milestone 一并去掉；峡谷赛前改成三段（进 BP / 轮到我 / BP 结束到载入完成的双方阵容分析，后者用离开选人时缓存的会话），轮到我那一手换成「对位克制 + 己方标签缺口」，并修掉峡谷事件里误插「可用名单还没发」那句 |
+| 2026-11-30 | 话术人格化落地（设计文档 §13，`SH9`–`SH11`）：`Moment` 加 `speech` / `hint` 三档（`verbatim` 白名单 = 三选一 + 里程碑，`result` 是台账，其余 `fact` 可带一行「可参考这样说」）；新增 `src/voice/profiles/`（coach / teammate / tablemate / custom，`custom` 读部署目录话术包，坏了回退并写进设置页）；新增 `promptDocs`（`role: 'envPrompt'`）+ `src/ENV_PROMPT.md` 与 `envPromptVars()`（只有 `botName` / 口吻 / 三条线档位，无实时状态、无人格文本）；`coach_live` 回看与页面时间轴改成「事实 + 条数」，不再复述原句 |
+| 2026-11-30 | 实机云顶一局（恭喜发财 6080）复盘修的四处：①局末统计按**实测结构**重写（`statsBlock` 包裹、名次叫 `ffaStanding`、棋子叫 `championName`、八行没有本地标记→按 PUUID 认自己，`world.selfId()` 取 `/lol-summoner/v1/current-summoner`），旧解析在真实文件上恒返回 null（测试样例是想象的形状，所以一直绿的）；②`LobbyState` 补 `EndOfGameInterstitial` / `EndOfGameSummary`（之前落到 `unknown`，状态页把结算页印成「大厅」），`Exiting` 与当前状态相同时先清成未知；③棋子名在静态资料没加载时用客户端英雄表兜底（`unitAlias()` + `champions.byAlias`），不再整页 `DA_18_xxx（资料表未收录）`；④确认框那句带上模式名（实机被回「框？我哪个程序的框」）|
+| 2026-11-30 | 落地对照结论（`SH13`–`SH17`）：新增 `coach_events` / `coach_ledger_read` / `coach_transient` / `coach_knowledge` 四个只读工具与 `history` / `ledger` / `transient` / `knowledge` / `sanitize` 五个模块。流水换局清空、有界 200 条，上下线**只进流水不投递**；账本自动入账（与赛后一页同一份数据）+ 判重（真号优先，否则模式 + KDA + 时长 ±2s + 12 小时窗口），工具只读、坏行与缺号分别点名；陈旧度按**对局钟**算（暂停不计），只说数据新旧、不硬编码刷新间隔；知识包只读部署目录文件、逐条点名没收下的条目；清洗统一走 `sanitize.ts`（名字 24 / 令牌 64 / 报错 120）；自己阵亡入播报（`ChampionKill` 的受害者是自己，不加请求），但**不报复活秒数**（秒数只在 `coach_transient`）。工具 8→12，`npm run verify` 全绿（34 文件 / 584 用例）|
+| 2026-11-30 | 轮询两档 + 退避（`SR9`，`polling.ts`）：`setInterval` 换成 `setTimeout` 链，每拍间隔由 `planPoll` 算——**对局档** `pollSeconds`（`None` / `Lobby` / 空阶段以外一律算对局档，认不出的新阶段宁可多问）、**待机档** `idlePollSeconds`（大厅 + 没凭据）、**退避** 基础 × 2^连错、封顶 `backoffMaxSeconds`。连错只在「凭据在手、问了没答」时累加：没客户端与国服大厅 404 都不算（否则刚打开客户端要多等一分钟）；退避期间档位沿用 `lastPhase`，局内掉线不掉回待机档；一次读通立即归零。`pollOnce` 兜住 tick 抛出的异常，一次坏拍不停摆。`coach_health` 加「轮询：」一行，设置页把「对局中 / 待机 / 退避上限」放成一行；三个键保存即重排（35 文件 / 602 用例）|
+| 2026-12-02 | 第二轮审查修复（`docs/代码审查报告-2026-12-01.md` §10）：白名单改 `Object.hasOwn`（原型键不再算「在名单里」）、`tftlog` 两处读用 `readSync` 返回值与 `subarray`；`coach_result` 按 `resultLine`（`rift`/`aram`/`tft`）分派，云顶局末不再被上一局峡谷页盖住；`AugmentSource` 失败后 60 秒冷却、同来源只留一条错误、并发 `load()` 合并；`stop()` 拆成 `resetSession()` / `resetClient()` 两组；话术包保存与读取共用 `isPackFileName()`（`.`/`..` 也拒）；知识包坏 JSON / 读不出返回 `pack: null`；流水阶段键改单调 `phaseSeq`；内存态基线允许 `null`；`tfteog` 的 `err.message` 走 `errorText()`；设置页数字框只挂 `change`。程序规则同步了 `SH13` / `SH15` / `SH16` / `TF6`、External data 与设置页各节（35 文件 / 608 用例）|
 
 ---
 
@@ -334,7 +49,7 @@ never committed.
 
 ```bash
 codegraph status                          # must print "Index is up to date" before trusting a query
-codegraph sync                            # after adding / renaming files (incremental, a few seconds)
+codegraph sync                            # after ANY source edit: add / rename / delete / modify (incremental, seconds)
 codegraph index                           # full rebuild when the database is stale or corrupt
 codegraph query <name>                    # where a symbol lives, and what kind it is
 codegraph node --file src/world.ts        # one file's symbol table + who depends on it
@@ -365,11 +80,16 @@ Rules:
    Do not "fix" a cycle this command reports without reproducing it from `./` imports first.
 5. **The index does not cover `vendor/cortico` or `node_modules`** (both junctions). Do not index, read
    or edit them; they belong to the host.
-6. **`sync` after adding or renaming a file**, or `query` keeps answering with the old signature — the
-   symptom is "No results found" for a function you just wrote.
+6. **`sync` after ANY code change** — adding, renaming, deleting a file, or editing a symbol/signature
+   inside one. The graph is a snapshot: without `sync`, `query` keeps answering with the old signature,
+   `impact` misses new callers, and `affected` picks the wrong tests. The symptom is "No results found"
+   for a function you just wrote. Run `status` first if unsure — it prints "Index is up to date" only
+   when the snapshot matches the working tree; then `sync` (incremental) or `index` (full rebuild, only
+   when the database is stale/corrupt). Always `sync` before using the graph to reason about a change
+   you just made.
 7. **The graph records structure, not intent.** The 404 rule, the timer budget, the injection seam and
-   `合规边界.md` are prose here for a reason: the graph can tell you who calls `lcuGet`, never whether a
-   second write path is allowed. When the two disagree, this file wins.
+   `合规边界.md` are prose in `docs/程序规则.md` for a reason: the graph can tell you who calls `lcuGet`,
+   never whether a second write path is allowed. When the two disagree, the program rules win.
 
 ---
 
@@ -381,13 +101,21 @@ This package is developed **outside** the Coopanion monorepo and carries its own
 ```bash
 npm run check-api   # framework version + contract version vs framework-pin.json
 npm run typecheck   # tsc -p tsconfig.json --noEmit
-npm test            # vitest run (21 files, 327 tests)
+npm test            # vitest run (28 files, 503 tests)
 npm run describe    # regenerate describe.json from the definition
 npm run verify      # all four, in that order
 ```
 
 `describe.json` must be regenerated after any change to the tools or events; `npm run describe` must run
 clean with no warnings.
+
+**`dist/` is a build artifact, and `npm run verify` does not rebuild it.** The page loads
+`cortico.webUiClient` → `dist/webui.js`, so a change to `src/webui/client.ts` is invisible until
+`npm run build` (esbuild → `dist/webui.js` + map) is run and the extension is restarted. The failure mode is
+confusing rather than loud: the browser keeps the old bundle while the server has already dropped the old
+snapshot fields, so the page renders section titles that read `undefined`. Edit the client → `npm run build`
+→ restart → then look at the page. `verify` stays green either way, which is exactly why this belongs in the
+list rather than in the "if you remember" category.
 
 ### Following a framework bump
 
@@ -440,7 +168,9 @@ answers the old way.
 ## Status and next steps
 
 The ordered plan, per-task acceptance criteria, and the live-verification findings (V1–V6) live in
-`../任务清单.md`. Done: M1, M2.1–M2.7, M3.1–M3.7, M4 (incl. M4.7), M5.1–M5.4 and M5.6–M5.9, M6.1–M6.4,
+`../任务清单.md` — note that it still uses the **legacy `M*` / `R*` ids**: the per-mode re-cut (`SH*` /
+`SR*` / `AR*` / `TF*`) and its acceptance table are in `docs/2026-11-26设计文档.md`, and §8.5 there maps old
+id → new owner. When the two disagree, the design doc wins for per-mode work. Done: M1, M2.1–M2.7, M3.1–M3.7, M4 (incl. M4.7), M5.1–M5.4 and M5.6–M5.9, M6.1–M6.4,
 M6.6, M6.7, M7.1–M7.6, P1–P3, R1 and R2. Every item is closed except two that are closed **by decision**
 rather than by work: M4.6 (OCR fallback — the log route is faster) and M5.5 (TFT board input — the pool
 calculator and comp board come first).
@@ -463,10 +193,57 @@ The design doc re-cuts the whole World by **what the person is playing** (`rift`
 - `SH1` — `modeLineOf` / `modeLineDetail` / `modeLineLabel` in `modes.ts`, one assertion per bucket.
 - `SH4` — `src/voice/` (Moment, gate, templates), the `coach.moment` event, and the `coach_live` tail.
 - `TF1` — `TftLogWatcher` in `tftlog.ts`: an offset instead of a 2 MB re-read every two seconds.
+- **`AR1`–`AR5`, `AR8`, `AR9`** (phase D, the ARAM line) — `src/voice/aram.ts`: the candidate / bench
+  one-liners, the `choice` line's 60s expiry and latency accounting, the `eventdata` tick that turns
+  multikill / ace / turret into one short line, the Mayhem-only `choice` rule in the gate, and the
+  `coach_health` sentences for both failure states. Details in `docs/程序规则.md`.
+- **`AR10`** (anvils are not a decision) — `isAnvilName` / `isAnvilDesc` in `format.ts`, used by
+  `augment-view.ts` (the detail lists them as `不参与排序`) and `choiceText()` (they are dropped before
+  ranking; all three anvils returns an empty string and the offering is not spoken). The ranking's
+  denominator is the number of *rankable* cards, not three.
+- **`SH6`** (the voice switches) — `voice.level` plus `voice.rift` / `voice.aram` / `voice.tft` in
+  `config.ts`, read through `levelForLine`; `off` / `quiet` / `normal` / `chatty`, where `chatty`
+  halves the silence window instead of raising the per-game cap. Both doors validate
+  (`isVoiceLevel` for the page patch, `readVoiceLevel` for the hand-edited file): a typo is `normal`,
+  never `off`.
+- **`SR3`** (phase C, the Rift line) — `src/voice/rift.ts` + `src/voice/events.ts`: first blood
+  / multikill / ace / dragon / herald / baron / turret / barracks, the 0–10-minute quiet window,
+  and the shared `eventdata` readers ARAM now uses too. `syncAramLive` became
+  `syncLiveVoice` (one channel, roster read on a per-line schedule), `InhibKilled` was added to the
+  parser, and the opening line waits for `InProgress` instead of speaking on `GameStart`.
+- **`SR5` retired 2026-11-30**, together with `SR4`'s baron-spawn milestone: `src/objective-timer.ts`,
+  `objectiveRules` / `objectiveCallout` and the settings block are gone. The client has no timer endpoint,
+  so every countdown was an inference; the product no longer wants one. Nothing in a Rift match may count
+  down to a spawn — a spawn is mentioned only when someone kills it, from the kill event.
+- **`SH7` / `SR6`** (phase E, the post-game page) — `src/result.ts`: `parseResultSummary` +
+  `resultLines` turn the frozen `eog-stats-block` panel into four sections (结果 / 我 / 双方 / 一句).
+  Damage share and damage per gold follow `cortico-world-lol/src/eogDamage.ts`: a missing / non-finite /
+  negative field or a zero denominator is `null` with a reason, and a partial team sum is never used.
+  `world.ts` reads the panel at most 5 times, 2s apart, freezes the first usable one, and pushes
+  `coach.result` once on the same tick as `coach.gameover`; `coach_result` answers with the same string
+  afterwards. No panel → the page still goes out with result and duration, saying the panel was not read.
 
-Baseline after this batch: `npm run verify` green, **7 tools / 5 events**, 21 test files / 327 tests.
+Baseline after this batch: `npm run verify` green, **8 tools / 6 events**, 28 test files / 503 tests.
 
-Not started from that document: in-match event sources (`SR3` / `AR5`, gated on `V7` / `V8`),
-`coach.result` + `coach_result` (that is what makes 8 tools / 6 events, phase E), TFT phase beats
-(`TF3`–`TF6`), the page timeline, and the voice switches (`SH6`: `voice.level`, `voice.<line>`). The
-per-line budget numbers those switches will pick from already live in `VOICE_BUDGETS`.
+**2026-11-30 落地对照批（`SH13`–`SH17`）**: four read-only tools (`coach_events` / `coach_ledger_read` /
+`coach_transient` / `coach_knowledge`) and five modules (`history` / `ledger` / `transient` / `knowledge` /
+`sanitize`), ported against `cortico-world-lol@0.1.2`. Rules live in `docs/程序规则.md` under
+「本局流水、账本、内存态与知识包（`SH13`–`SH16`）」. What did **not** land on purpose: writing a profile
+from a tool (`lol_ledger_write`), and putting a match summary into the system prompt
+(`lol.match.summary` — `ENV_PROMPT` deliberately carries no live state). The polling tiers landed in the
+next batch (`SR9`).
+
+**2026-11-30 轮询两档 + 退避（`SR9`）**: the `setInterval` is gone — the loop is a `setTimeout` chain and
+each tick's delay is decided by `src/polling.ts` (`planPoll`): active tier `pollSeconds` for every phase
+except `None` / `Lobby` / empty, idle tier `idlePollSeconds` for those plus "no credentials", backoff
+base × 2^streak capped at `backoffMaxSeconds`. Only ticks that **had credentials and still failed** count
+toward the streak; "no client" and the mainland 404 do not. The tier survives a failed tick by falling
+back to `lastPhase` (a mid-game drop must not land in the 15s idle tier). `pollOnce` catches anything a
+tick throws so one bad tick cannot silence the World. Plan (`tier` / `errors` / `why`) shows up in
+`coach_health` as `轮询：…` and on the settings page as one row (`对局中` / `待机` / `退避上限`).
+Current baseline: `npm run verify` green, **12 tools / 6 events**, 35 test files / 602 tests.
+
+Not started from that document: the Rift failure-state wording (`SR7`), the ARAM post-game page (`AR7`),
+TFT phase beats (`TF3`–`TF6`), and the page timeline. `SR5` (jungle timers) is not "off" any more — it is
+**removed**; do not reintroduce a spawn countdown without a product decision. The per-line budget numbers
+those switches pick from live in `VOICE_BUDGETS`.

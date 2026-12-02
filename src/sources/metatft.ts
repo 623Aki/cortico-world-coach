@@ -306,6 +306,14 @@ export class MetatftSource {
 
   private cacheKey = '';
 
+  /**
+   * 已经取到的那一份，不发请求。局末的「与赛前榜对照」用它：那一页是在对局结束时生成的，
+   * 不能为了写一句话去拉一次榜，也不该把一个 24MB 的静态表拖进结算窗口。
+   */
+  peek(): MetatftCatalog | null {
+    return this.cache;
+  }
+
   private empty(query: MetatftQuery, reason: string): MetatftCatalog {
     return {
       patch: '',

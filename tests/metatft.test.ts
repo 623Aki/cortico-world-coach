@@ -17,7 +17,7 @@ import {
   statsUrl,
 } from '../src/sources/metatft.ts';
 import { parseTftStatic, TftStaticSource } from '../src/sources/tft-static.ts';
-import { parseTftRank, rankText, tftCompLines, tftQueueText, traitText, unitText } from '../src/tft.ts';
+import { parseTftRank, rankText, tftCompLines, tftQueueText, traitText, unitAlias, unitText } from '../src/tft.ts';
 
 function statsFixture(rows: Array<{ cluster: string; places: number[] }>) {
   return { results: [{ cluster: '', places: [999_999] }, ...rows] };
@@ -186,6 +186,15 @@ describe('展示（M5.3）', () => {
     expect(unitText('DA_18_Unknown', BOOK)).toContain('资料表未收录');
     expect(traitText('DA_18_Unknown_2', BOOK)).toContain('资料表未收录');
     expect(traitText('DA_18_Defender_3', null)).toContain('资料表未收录');
+  });
+
+  // 静态资料（24MB）没加载过时，局末一页靠客户端英雄表兜底；这一步只是把 id 削成别名。
+  it('unitAlias turns a DA_ id into the champion alias', () => {
+    expect(unitAlias('DA_18_Cassiopeia')).toBe('Cassiopeia');
+    expect(unitAlias('DA_Fiddlesticks18')).toBe('Fiddlesticks');
+    expect(unitAlias('DA_18_GnarSmall')).toBe('GnarSmall');
+    expect(unitAlias('DA_Sentinel18')).toBe('Sentinel');
+    expect(unitAlias('DA_18_Defender_3')).toBe('Defender_3');
   });
 });
 

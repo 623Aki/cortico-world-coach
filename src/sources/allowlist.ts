@@ -1,5 +1,5 @@
 /**
- * 出网白名单。这个包只碰四个域名，且每个域名的用途都写死在下面。
+ * 出网白名单。这个包只碰五个域名，且每个域名的用途都写死在下面。
  *
  * 为什么要有这一层：外部数据的地址散在各个 source 模块里，改一处忘一处就会悄悄发到别的地方。
  * 所有 `request()` 之前都过一遍 `assertAllowedUrl()`，不在名单里的地址直接抛错——宁可这次不给数据，
@@ -35,7 +35,8 @@ export function assertAllowedUrl(raw: string): URL {
     throw new Error(`不是合法地址：${raw}`);
   }
   if (url.protocol !== 'https:') throw new Error(`只发出网 https 请求：${raw}`);
-  if (!(url.hostname in ALLOWED_HOSTS)) {
+  // 必须用 `Object.hasOwn`：`in` 会走原型链，`constructor` / `__proto__` 都算「在名单里」。
+  if (!Object.hasOwn(ALLOWED_HOSTS, url.hostname)) {
     throw new Error(`不在出网白名单里：${url.hostname}`);
   }
   if (url.hostname === 'raw.githubusercontent.com' && !url.pathname.startsWith(RAW_REPO_PREFIX)) {

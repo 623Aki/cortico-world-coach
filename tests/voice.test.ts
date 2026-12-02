@@ -5,9 +5,20 @@
  * 而不是等第一局结束才被人说「太吵」。
  */
 import { describe, expect, it } from 'vitest';
-import { choiceText, enteredText, gamesLabel, lookBackLine, spokenQueue, type CandidateView } from '../src/voice/speak.ts';
-import { momentId, sortByPriority, type Moment } from '../src/voice/moment.ts';
-import { KIND_COOLDOWN_MS, VOICE_BUDGETS, VoiceGate } from '../src/voice/gate.ts';
+import { choiceText, enteredText, gamesLabel, lookBackLine, momentBody, spokenQueue, type CandidateView } from '../src/voice/speak.ts';
+import { momentId, sortByPriority, speechOf, VERBATIM_KINDS, type Moment } from '../src/voice/moment.ts';
+import {
+  budgetFor,
+  isVoiceLevel,
+  KIND_COOLDOWN_MS,
+  levelAllows,
+  levelForLine,
+  readVoiceLevel,
+  readVoiceLevelOrEmpty,
+  VOICE_BUDGETS,
+  VOICE_LEVELS,
+  VoiceGate,
+} from '../src/voice/gate.ts';
 
 const moment = (over: Partial<Moment> = {}): Moment => ({
   id: 'h:test',
@@ -84,7 +95,7 @@ describe('VoiceGate', () => {
   });
 
   it('milestone 一局每类一次，不套时间冷却', () => {
-    const gate = new VoiceGate('tft', { cap: 10, minSilenceMs: 90_000 });
+    const gate = new VoiceGate('tft', { budget: { cap: 10, minSilenceMs: 90_000 } });
     const enter = moment({ id: 'e1', line: 'tft', kind: 'milestone', facts: { milestone: 'enter' } });
     const draft = moment({ id: 'd1', line: 'tft', kind: 'milestone', facts: { milestone: 'draft' } });
     expect(gate.admit(enter, 0).ok).toBe(true);
@@ -96,7 +107,7 @@ describe('VoiceGate', () => {
   });
 
   it('每局硬上限不看档位：到数就闭嘴', () => {
-    const gate = new VoiceGate('none', { cap: 2, minSilenceMs: 0 });
+    const gate = new VoiceGate('none', { budget: { cap: 2, minSilenceMs: 0 } });
     expect(gate.admit(moment({ id: 'a', line: 'none', kind: 'choice' }), 0).ok).toBe(true);
     expect(gate.admit(moment({ id: 'b', line: 'none', kind: 'choice' }), 0).ok).toBe(true);
     expect(gate.admit(moment({ id: 'c', line: 'none', kind: 'choice' }), 0)).toEqual({ ok: false, reason: 'cap' });
@@ -205,19 +216,157 @@ describe('choiceText', () => {
 });
 
 describe('lookBackLine', () => {
-  it('回看只拼接、不改写，成句自带时刻时不重复标注', () => {
+  it('回看报事实与条数，不复述「它当时说的原话」', () => {
     const line = lookBackLine([
       moment({ id: 'a', text: '一血在对面（02:41）。', at: '02:41' }),
       moment({ id: 'b', text: '三杀（12:31）。', at: '12:31' }),
     ]);
-    expect(line).toBe('刚才值得说的：一血在对面（02:41）；三杀（12:31）。');
+    expect(line).toBe('这一局说过 2 条（事实）：一血在对面（02:41）；三杀（12:31）。');
+  });
+
+  it('超过上限时写明「最近几条」，总数照报', () => {
+    const line = lookBackLine(
+      [
+        moment({ id: 'a', text: '一血在对面（02:41）。', at: '02:41' }),
+        moment({ id: 'b', text: '三杀（12:31）。', at: '12:31' }),
+        moment({ id: 'c', text: '己方推掉二塔（20:00）。', at: '20:00' }),
+        moment({ id: 'd', text: '团灭对面（26:10）。', at: '26:10' }),
+      ],
+      2,
+    );
+    expect(line).toBe('这一局说过 4 条，最近 2 条（事实）：己方推掉二塔（20:00）；团灭对面（26:10）。');
   });
 
   it('成句没带时刻时由回看补上', () => {
-    expect(lookBackLine([moment({ id: 'a', text: '进了（单双排）。', at: '00:00' })])).toBe('刚才值得说的：进了（单双排）（00:00）。');
+    expect(lookBackLine([moment({ id: 'a', text: '进了（单双排）。', at: '00:00' })])).toBe(
+      '这一局说过 1 条（事实）：进了（单双排）（00:00）。',
+    );
   });
 
   it('一条都没说过时不出这一行', () => {
     expect(lookBackLine([])).toBe('');
+  });
+});
+
+
+describe('话术三档（SH9）', () => {
+  it('verbatim 是白名单：只有三选一与里程碑，集合外一律不是照说', () => {
+    expect(VERBATIM_KINDS).toEqual(['choice', 'milestone']);
+    for (const kind of ['highlight', 'note', 'encourage', 'result'] as const) {
+      expect(speechOf({ kind })).not.toBe('verbatim');
+    }
+    expect(speechOf({ kind: 'choice' })).toBe('verbatim');
+    expect(speechOf({ kind: 'milestone' })).toBe('verbatim');
+    expect(speechOf({ kind: 'result' })).toBe('ledger');
+  });
+
+  it('显式写的 speech 优先于按 kind 推出来的档位', () => {
+    expect(speechOf({ kind: 'choice', speech: 'fact' })).toBe('fact');
+    expect(speechOf({ kind: 'note', speech: 'ledger' })).toBe('ledger');
+  });
+
+  it('fact 档：第一行事实，第二行参考；参考行整行删掉事实不丢', () => {
+    const base = moment({ kind: 'highlight', text: '一血，你拿的（02:41）。' });
+    expect(momentBody(base)).toBe('一血，你拿的（02:41）。');
+    const withHint = momentBody(base, '一血，你拿的（02:41），这波赚了。');
+    expect(withHint).toBe('一血，你拿的（02:41）。\n可参考这样说：一血，你拿的（02:41），这波赚了。');
+    // 删掉第二行，第一行仍是完整一句，数字与时刻都在。
+    expect(withHint.split('\n')[0]).toBe('一血，你拿的（02:41）。');
+  });
+
+  it('verbatim / ledger 不吃参考行：抢窗口的句子多一行就是干扰', () => {
+    const choice = moment({ kind: 'choice', text: '位2，本英雄 54.3%（1.2 万局）。' });
+    expect(momentBody(choice, '随便换一种说法。')).toBe(choice.text);
+    const result = moment({ kind: 'result', text: '结果：这一局赢了（26:14）。' });
+    expect(momentBody(result, '另一种说法。')).toBe(result.text);
+  });
+
+  it('参考行与事实逐字相同时不重复印一遍', () => {
+    const base = moment({ kind: 'note', text: '三杀（12:31）。' });
+    expect(momentBody(base, '三杀（12:31）。')).toBe('三杀（12:31）。');
+  });
+});
+
+
+describe('锻造器不参与推荐（AR10）', () => {
+  const candidate = (over: Partial<CandidateView> = {}): CandidateView => ({
+    slot: 0,
+    name: '大力',
+    tier: '银',
+    heroWin: 0.5,
+    heroGames: 12_000,
+    lowSample: false,
+    globalWin: 0.52,
+    ...over,
+  });
+
+  it('三张里有一张锻造器：只在另外两张里排序，并说明剔掉了谁', () => {
+    const text = choiceText(
+      [
+        candidate({ slot: 0, heroWin: 0.52 }),
+        candidate({ slot: 1, name: '属性！', tier: '银', heroWin: 0.61, anvil: true }),
+        candidate({ slot: 2, heroWin: 0.55 }),
+      ],
+      { hideWinRates: false },
+    );
+    // 位号还是屏幕上那张牌的位置，不会因为剔掉一张而重排。
+    expect(text.startsWith('位3')).toBe(true);
+    expect(text).toContain('锻造器不参与');
+    expect(text).not.toContain('61.0%');
+  });
+
+  it('三张全是锻造器：返回空串，调用方据此整条不说', () => {
+    const text = choiceText(
+      [
+        candidate({ slot: 0, name: '属性！', anvil: true }),
+        candidate({ slot: 1, name: '属性叠属性！', anvil: true }),
+        candidate({ slot: 2, name: '属性叠属性叠属性！', anvil: true }),
+      ],
+      { hideWinRates: false },
+    );
+    expect(text).toBe('');
+  });
+});
+
+describe('话痨档位（SH6）', () => {
+  it('四个档位是仅有的合法值；认不出来的按 normal 走，不当成 off', () => {
+    expect(VOICE_LEVELS).toEqual(['off', 'quiet', 'normal', 'chatty']);
+    expect(isVoiceLevel('chatty')).toBe(true);
+    expect(isVoiceLevel('norml')).toBe(false);
+    expect(readVoiceLevel('norml')).toBe('normal');
+    expect(readVoiceLevel(undefined)).toBe('normal');
+    expect(readVoiceLevelOrEmpty('')).toBe('');
+    expect(readVoiceLevelOrEmpty('loud')).toBe('');
+  });
+
+  it('off 什么都不说，quiet 只留三选一与赛果', () => {
+    for (const kind of ['choice', 'result', 'highlight', 'note', 'encourage', 'milestone'] as const) {
+      expect(levelAllows('off', kind)).toBe(false);
+      expect(levelAllows('normal', kind)).toBe(true);
+      expect(levelAllows('chatty', kind)).toBe(true);
+    }
+    expect(levelAllows('quiet', 'choice')).toBe(true);
+    expect(levelAllows('quiet', 'result')).toBe(true);
+    expect(levelAllows('quiet', 'highlight')).toBe(false);
+  });
+
+  it('chatty 只把静默窗口减半，不动每局上限', () => {
+    const base = budgetFor('aram', 'normal');
+    const chatty = budgetFor('aram', 'chatty');
+    expect(chatty.cap).toBe(base.cap);
+    expect(chatty.minSilenceMs).toBe(Math.round(base.minSilenceMs / 2));
+    expect(budgetFor('rift', 'quiet')).toEqual(VOICE_BUDGETS.rift);
+  });
+
+  it('按线覆盖：空串跟随总档位，写死的值盖过总档位', () => {
+    expect(levelForLine({ level: 'normal', aram: '' }, 'aram')).toBe('normal');
+    expect(levelForLine({ level: 'normal', aram: 'off' }, 'aram')).toBe('off');
+    expect(levelForLine({ level: 'chatty' }, 'rift')).toBe('chatty');
+  });
+
+  it('闸门用档位挡下播报，理由写 level 而不是 cooldown', () => {
+    const gate = new VoiceGate('aram', { level: 'quiet' });
+    expect(gate.admit(moment({ id: 'a', kind: 'highlight', line: 'aram' }), 0)).toEqual({ ok: false, reason: 'level' });
+    expect(gate.admit(moment({ id: 'b', kind: 'choice', line: 'aram' }), 0).ok).toBe(true);
   });
 });

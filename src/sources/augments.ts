@@ -19,6 +19,12 @@ export const AUGMENT_RANK_URL =
 const TABLE_TTL_MS = 6 * 3600_000;
 const RANK_TTL_MS = 30 * 60_000;
 
+/**
+ * 失败后的冷却：页面每 2 秒拉一次状态、每次都会走到 `load()`，端点挂掉时不能每 2 秒叠一次
+ * 8 秒超时的请求。冷却期内直接返回上一次的缓存与失败说明。
+ */
+const RETRY_MS = 60_000;
+
 export type AugmentLevel = 'silver' | 'gold' | 'prismatic' | '';
 
 /** 一个强化在"该不该选"这件事上需要的全部字段。 */
@@ -155,6 +161,10 @@ export class AugmentSource {
   private rank: { at: number; date: string; rows: Map<number, { win: number; winRank: number; pick: number }> } | null =
     null;
   private failures: string[] = [];
+  /** 冷却到什么时候。失败后置为 `now + RETRY_MS`，期间 `refresh()` 直接返回。 */
+  private retryAt = 0;
+  /** 在途的刷新：页面刷新与工具调用撞在一起时合并成一次请求。 */
+  private inflight: Promise<void> | null = null;
 
   constructor(
     private readonly options: {
@@ -167,14 +177,23 @@ export class AugmentSource {
     return (this.options.now ?? Date.now)();
   }
 
+  /** 记一次来源失败：同一来源只留最后一条，并进入冷却。 */
+  private fail(prefix: '资料表' | '榜单', err: unknown): void {
+    const message = `${prefix}：${err instanceof Error ? err.message : String(err)}`;
+    this.failures = this.failures.filter((line) => !line.startsWith(prefix));
+    this.failures.push(message);
+    this.retryAt = this.now + RETRY_MS;
+  }
+
   private async refresh(): Promise<void> {
+    if (this.now < this.retryAt) return;
     const fetch = this.options.fetchJson ?? fetchJson;
     if (!this.table || this.now - this.table.at > TABLE_TTL_MS) {
       try {
         this.table = { at: this.now, map: parseKiwiTable(await fetch(AUGMENT_TABLE_URL, { 'User-Agent': 'Mozilla/5.0' })) };
         this.failures = this.failures.filter((f) => !f.startsWith('资料表'));
       } catch (err) {
-        this.failures.push(`资料表：${err instanceof Error ? err.message : String(err)}`);
+        this.fail('资料表', err);
       }
     }
     if (!this.rank || this.now - this.rank.at > RANK_TTL_MS) {
@@ -188,13 +207,22 @@ export class AugmentSource {
         this.rank = { at: this.now, date: parsed.date, rows: parsed.rows };
         this.failures = this.failures.filter((f) => !f.startsWith('榜单'));
       } catch (err) {
-        this.failures.push(`榜单：${err instanceof Error ? err.message : String(err)}`);
+        this.fail('榜单', err);
       }
     }
   }
 
+  /** 并发的 `load()` 共用一次刷新：页面 2 秒一拉，不能叠成并行的同一批请求。 */
+  private refreshOnce(): Promise<void> {
+    if (this.inflight) return this.inflight;
+    this.inflight = this.refresh().finally(() => {
+      this.inflight = null;
+    });
+    return this.inflight;
+  }
+
   async load(): Promise<AugmentCatalog> {
-    await this.refresh();
+    await this.refreshOnce();
     const table = this.table?.map ?? new Map<string, AugmentInfo>();
     const rank = this.rank;
     const failures = [...this.failures];
@@ -212,7 +240,10 @@ export class AugmentSource {
       `资料表 ${table.size} 条`,
       rank && rank.rows.size > 0 ? `榜单 ${rank.rows.size} 条（${rank.date || '日期未给'}）` : '榜单没取到',
       ...failures,
-    ].join('，');
+      this.now < this.retryAt ? `上次失败，${Math.ceil((this.retryAt - this.now) / 1000)} 秒后再试` : '',
+    ]
+      .filter(Boolean)
+      .join('，');
 
     const sources: SourceRef[] = [];
     if (this.table) sources.push({ url: AUGMENT_TABLE_URL, fetchedAt: new Date(this.table.at).toISOString() });

@@ -148,7 +148,9 @@ export function modeLineOf(kind: QueueKind): ModeLine {
  * 子档：乱斗要分普通与海克斯（海克斯多一个三选一决策节拍），其余线没有子档。
  * 设计文档 §3.1 的那张表就是这两个函数的全部内容。
  */
-export function modeLineDetail(kind: QueueKind): 'rift' | 'aram.classic' | 'aram.mayhem' | 'tft' | 'none' {
+export type ModeLineDetail = 'rift' | 'aram.classic' | 'aram.mayhem' | 'tft' | 'none';
+
+export function modeLineDetail(kind: QueueKind): ModeLineDetail {
   if (kind === 'mayhem') return 'aram.mayhem';
   const line = modeLineOf(kind);
   // 剩下的乱斗就是普通乱斗；`rift` / `tft` / `none` 没有子档，原样返回。

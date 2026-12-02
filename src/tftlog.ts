@@ -36,10 +36,13 @@ const TAIL_BYTES = 2 * 1024 * 1024;
 /** 小于这个体积就整份读。实测一个会话的日志 2 MB 上下（超过就轮转成 TFT-backup-*.log）。 */
 const WHOLE_FILE_MAX = 8 * 1024 * 1024;
 
-/** 日志多久没动就算「TFT 没在写」。大厅里它也在写（光标/贴图），所以这个窗口可以很短。 */
-const STALE_MS = 120_000;
+/**
+ * 日志多久没动就算「TFT 没在写」。大厅里它也在写（光标/贴图），所以这个窗口可以很短。
+ * 导出给说话层用：一份两分钟没动的日志里那行 `AFK Check` 是上个世纪的，不该拿去提醒人。
+ */
+export const TFT_LOG_STALE_MS = 120_000;
 
-export type TftLobbyState = 'frontend' | 'solomode' | 'matchmaking' | 'ingame' | 'unknown';
+export type TftLobbyState = 'frontend' | 'solomode' | 'matchmaking' | 'ingame' | 'endofgame' | 'unknown';
 
 export interface TftLogFacts {
   /** 最后一行的时间（ISO）。日志是 UTC 写的，这里按 UTC 解析。 */
@@ -53,8 +56,20 @@ export interface TftLogFacts {
   queueName: string;
   /** 确认框在等（`Match found, showing AFK Check Modal` 之后还没 `Accepted match`）。 */
   afkCheck: boolean;
+  /**
+   * 确认框弹出那一行的时间（ISO）。**不是**日志最后一行的时间：最后一行每几秒就变，
+   * 拿它当去重键会让同一个确认框每次都被当成新的一次。
+   */
+  afkAt: string | null;
   /** 强化符文候选数量。`ChoiceCount[3]` 就是三选一；0 表示这一轮没给。 */
   choiceCount: number | null;
+  /**
+   * 最后一次强化窗口那一行的时间。`ChoiceCount` 是一个**状态**不是事件：同一个窗口里客户端会连写
+   * 几行（`Event[BeginGame]` / 选择确认……），所以窗口的同一性只能靠这一行自己的时间戳认。
+   */
+  choiceAt: string | null;
+  /** 那一行的生命周期事件名（`Event[BeginGame]` → `BeginGame`）；日志没给就是空串。 */
+  choiceEvent: string;
   /** 日志的 mtime：判断这份日志是不是还在写。 */
   ageMs: number;
   /** 扫描时看到的时间跨度，排查用。 */
@@ -66,6 +81,10 @@ const LOBBY_STATES: Record<string, TftLobbyState> = {
   SoloMode: 'solomode',
   Matchmaking: 'matchmaking',
   InGame: 'ingame',
+  // 实测（2026-11-30 16:10）一局打完会依次进这两个状态，之前没登记 → 落到 `unknown`，
+  // 状态页于是印成「大厅（日志里还没出现状态切换）」，与屏幕上正显示的结算页矛盾。
+  EndOfGameInterstitial: 'endofgame',
+  EndOfGameSummary: 'endofgame',
 };
 
 const PHASES: Record<string, TftLogFacts['phase']> = {
@@ -89,13 +108,28 @@ interface Accum {
   queueId: number | null;
   queueName: string;
   afkCheck: boolean;
+  afkAt: string | null;
   choiceCount: number | null;
+  choiceAt: string | null;
+  choiceEvent: string;
   at: string | null;
   firstAt: string | null;
 }
 
 function emptyAccum(): Accum {
-  return { lobbyState: 'unknown', phase: '', queueId: null, queueName: '', afkCheck: false, choiceCount: null, at: null, firstAt: null };
+  return {
+    lobbyState: 'unknown',
+    phase: '',
+    queueId: null,
+    queueName: '',
+    afkCheck: false,
+    afkAt: null,
+    choiceCount: null,
+    choiceAt: null,
+    choiceEvent: '',
+    at: null,
+    firstAt: null,
+  };
 }
 
 /**
@@ -115,12 +149,25 @@ function feed(acc: Accum, line: string): void {
     acc.lobbyState = LOBBY_STATES[entering[1]] ?? 'unknown';
     // 进对局就把确认框的等待状态清掉：那一轮已经过去了。
     if (acc.lobbyState === 'ingame') acc.afkCheck = false;
+    // 离开局内 = 这一局的阶段与强化窗口都不再成立。留着它们会让「局内阶段」在结算页上
+    // 继续显示 `combat`，也会让 `choiceCount` 一直是上一局的值。
+    else {
+      acc.phase = '';
+      acc.choiceCount = null;
+      acc.choiceAt = null;
+      acc.choiceEvent = '';
+    }
     return;
   }
   const exiting = /Exiting LobbyState\[ETFTLobbyState::(\w+)\]/.exec(line);
-  if (exiting && acc.lobbyState === 'unknown') {
-    // 只有还没读到过 Entering 时，才用 Exiting 猜一下上一个状态。
-    acc.lobbyState = LOBBY_STATES[exiting[1]] ?? 'unknown';
+  if (exiting) {
+    const leaving = LOBBY_STATES[exiting[1]] ?? 'unknown';
+    // 两种情况：
+    //   - 当前状态就是「正在离开」的那个 → 先清成未知，紧跟的 `Entering[Y]` 会填上。旧写法在这里
+    //     不动，于是「局内 → 结算」只读到 Exiting[InGame] 时仍停在 `ingame`，一局的结束判不出来。
+    //   - 还没读到过任何 Entering（日志从中间开始读）→ 用退出的那个状态兜底。
+    if (acc.lobbyState === leaving) acc.lobbyState = 'unknown';
+    else if (acc.lobbyState === 'unknown') acc.lobbyState = leaving;
     return;
   }
 
@@ -143,6 +190,7 @@ function feed(acc: Accum, line: string): void {
 
   if (/Match found, showing AFK Check Modal/.test(line)) {
     acc.afkCheck = true;
+    acc.afkAt = at;
     return;
   }
   if (/Accepted match|Match accepted successfully/.test(line)) {
@@ -157,7 +205,12 @@ function feed(acc: Accum, line: string): void {
   }
 
   const choices = /Augment choice lifecycle.*?ChoiceCount\[(\d+)\]/.exec(line);
-  if (choices) acc.choiceCount = Number(choices[1]);
+  if (choices) {
+    acc.choiceCount = Number(choices[1]);
+    acc.choiceAt = at;
+    const event = /Augment choice lifecycle.*?Event\[([^\]]*)\]/.exec(line);
+    acc.choiceEvent = event ? event[1] : '';
+  }
 }
 
 /** 整段文本 → 事实。导出成纯函数，测试不用碰文件。 */
@@ -183,10 +236,15 @@ export function readTftLogTail(path = defaultTftLogPath(), bytes = TAIL_BYTES): 
     const fd = openSync(path, 'r');
     try {
       const buf = Buffer.allocUnsafe(length);
-      readSync(fd, buf, 0, length, start);
+      // 用返回值，不用 `length`：`stat` 与 `readSync` 之间文件被截短时，尾部会是堆上的残留字节。
+      const read = readSync(fd, buf, 0, length, start);
+      if (read <= 0) return null;
       // 从文件中间开始读时，第一行多半是半截，丢掉——半截行可能把状态读错。
-      const text = buf.toString('utf8');
-      return { text: start > 0 ? text.slice(text.indexOf('\n') + 1 || 0) : text, mtimeMs: stat.mtimeMs };
+      // 整块都没有换行时也是半截（正在写）：丢掉，而不是把 `-1 + 1` 当成 0 留下来。
+      const text = buf.toString('utf8', 0, read);
+      const nl = text.indexOf('\n');
+      const body = start > 0 ? (nl >= 0 ? text.slice(nl + 1) : '') : text;
+      return { text: body, mtimeMs: stat.mtimeMs };
     } finally {
       closeSync(fd);
     }
@@ -251,17 +309,20 @@ export class TftLogWatcher {
       const length = size - start;
       const buf = Buffer.allocUnsafe(length);
       const fd = openSync(this.path, 'r');
+      let read = 0;
       try {
-        readSync(fd, buf, 0, length, start);
+        // 只认实际读到的字节：`stat` 之后文件被截短时，`length` 的尾部是未初始化内存。
+        read = readSync(fd, buf, 0, length, start);
       } finally {
         closeSync(fd);
       }
-      const end = buf.lastIndexOf(0x0a); // '\n'
+      const chunk = buf.subarray(0, Math.max(0, read));
+      const end = chunk.lastIndexOf(0x0a); // '\n'
       if (end >= 0) {
         // 从文件中间开始时，第一行是半截，丢掉；半截行可能把状态读错。
-        const begin = start > 0 && this.offset === null ? buf.indexOf(0x0a) + 1 : 0;
+        const begin = start > 0 && this.offset === null ? chunk.indexOf(0x0a) + 1 : 0;
         if (begin <= end) {
-          for (const line of buf.toString('utf8', begin, end).split(/\r?\n/)) {
+          for (const line of chunk.toString('utf8', begin, end).split(/\r?\n/)) {
             if (line) feed(this.acc, line);
           }
         }
@@ -292,7 +353,7 @@ export function judgeTftFromLog(
   input: { clientUp: boolean; lolInGame: boolean },
 ): TftState {
   if (!input.clientUp) return { kind: 'absent', label: '没在跑', why: 'TFT 客户端没运行', queueKind: null, queueId: null, queueName: '', phase: '' };
-  const stale = facts.ageMs > STALE_MS;
+  const stale = facts.ageMs > TFT_LOG_STALE_MS;
   const why = stale
     ? `日志 ${Math.round(facts.ageMs / 1000)} 秒没动，状态可能过期`
     : `日志 LobbyState=${facts.lobbyState}`;
@@ -310,6 +371,9 @@ export function judgeTftFromLog(
   }
   if (facts.lobbyState === 'ingame') {
     return { kind: 'ingame', label: '局内', why: `${why}，阶段 ${facts.phase || '未给'}`, queueKind, queueId, queueName, phase: facts.phase };
+  }
+  if (facts.lobbyState === 'endofgame') {
+    return { kind: 'lobby', label: '结算', why: `${why}（局末结算页）`, queueKind: null, queueId, queueName, phase: '' };
   }
   if (facts.lobbyState === 'matchmaking') {
     return { kind: 'matchmaking', label: '排队中', why, queueKind: null, queueId, queueName, phase: '' };

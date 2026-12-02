@@ -35,6 +35,13 @@ describe('出网白名单', () => {
     expect(() => assertAllowedUrl('https://raw.communitydragon.org/latest/plugins/x.js')).toThrow(CDRAGON_TFT_PREFIX);
   });
 
+  it('不吃原型链上的键：constructor / __proto__ 也必须被拒', () => {
+    // `in` 会把这两个当成「在名单里」，而它们是任何对象字面量都能命中的键。
+    expect(() => assertAllowedUrl('https://constructor/x.json')).toThrow('不在出网白名单里：constructor');
+    expect(() => assertAllowedUrl('https://__proto__/x.json')).toThrow('不在出网白名单里：__proto__');
+    expect(() => assertAllowedUrl('https://toString/x.json')).toThrow('不在出网白名单里：tostring');
+  });
+
   it('refuses plain http even on an allowed host', () => {
     expect(() => assertAllowedUrl('http://game.gtimg.cn/x.json')).toThrow('https');
   });

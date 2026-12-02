@@ -47,7 +47,7 @@
     },
     {
       "name": "coach_advice",
-      "description": "Pre-game advice for the queue the client is in: for ARAM and ARAM Mayhem it reports the champion board (win rate, pick rate, rank, sample size) and, when the champion select session is readable, which champions this side can still bring; for Summoner's Rift it reports only the draft facts (both sides' picks, bans, unfilled positions) and states that no trustworthy win-rate source exists for that queue. Pass `champion` (resource alias such as \"Zed\", or the Chinese name) to ask about one champion. Never returns a command, only data with its source and date.",
+      "description": "Pre-game advice for the queue the client is in. ARAM / ARAM Mayhem: the champion board (win rate, pick rate, rank, sample size) plus which champions this side can still bring. Summoner's Rift: the 101 lane board for the player's position (win / pick / ban, tier, counters), name lists for bans and picks that exclude everything already banned or locked, and this side's structural gaps; after the draft it reports both line-ups. States the missing source instead of guessing. Pass `champion` (resource alias such as \"Zed\", or the Chinese name) to ask about one champion. Never returns a command, only data with its source and date.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -61,13 +61,13 @@
         "read"
       ],
       "summary": {
-        "zh": "赛前建议：大乱斗/海克斯给英雄榜与备战席强弱依据，峡谷只给选人事实与位置缺口并说明没有可信胜率源。",
-        "en": "Pre-game advice: champion board and bench strength for ARAM/Mayhem, draft facts only for Summoner's Rift, with the missing data source stated."
+        "zh": "赛前建议：大乱斗/海克斯给英雄榜与备战席强弱依据；峡谷按位置给分路榜、禁用与选用名单（已禁已锁的剔掉）、己方缺口与对位克制，BP 结束后给双方阵容分析。",
+        "en": "Pre-game advice: champion board and bench strength for ARAM/Mayhem; for Summoner's Rift the lane board with ban/pick lists, structural gaps and lane counters, then both line-ups once the draft ends."
       }
     },
     {
       "name": "coach_live",
-      "description": "In-match facts from the local Live Client Data API (127.0.0.1:2999): your gold, level and key stats, both teams' champions with level, KDA, creep score and item value, and the recent objective events (dragons, Baron, Herald, turrets, kills). Item value is an estimate from visible item prices and never the player's real gold; enemy gold is not exposed by the client. Says the game is not running rather than answering with zeros.",
+      "description": "In-match facts from the local Live Client Data API (127.0.0.1:2999): your gold, level and key stats, both teams' champions with level, KDA, creep score and item value, and the recent objective events (dragons, Baron, Herald, turrets, kills). No spawn countdowns and no jungle timers: the client exposes no timer endpoint and this package never infers one. Item value is an estimate from visible item prices and never the player's real gold; enemy gold is not exposed by the client. Says the game is not running rather than answering with zeros.",
       "parameters": {
         "type": "object",
         "properties": {}
@@ -82,7 +82,7 @@
     },
     {
       "name": "coach_tft_comps",
-      "description": "Pre-game Teamfight Tactics comp board: the strongest comps right now with average placement, top-four rate, win rate and sample size, plus each comp's units with cost, its traits, and its augment tiers (tiers only — win rates for augments are never shown). Read from the public metatft board for the queue the client is in, with the patch, set and data time stated. Static pre-game data only: it does not read the board, the shop or any opponent.",
+      "description": "Pre-game Teamfight Tactics comp board: the strongest comps right now with average placement, top-four rate, win rate and sample size, plus each comp's units with cost, its traits, and its augment tiers (tiers only — win rates for augments are never shown). Works in the TFT standalone client too, where the queue is read from TFT's own log rather than from the League client's gameflow. Read from the public metatft board for the queue the client is in, with the patch, set and data time stated. Static pre-game data only: it does not read the board, the shop or any opponent.",
       "parameters": {
         "type": "object",
         "properties": {
@@ -138,6 +138,108 @@
         "zh": "云顶牌库计算器：单卡总张数、自己与手动输入的对手持有后剩余张数，配置了概率表时给一次刷新的命中率；不读对手棋盘。",
         "en": "TFT pool calculator: copies left after your holdings and a typed-in opponent count, plus hit chance when a shop-odds table is configured."
       }
+    },
+    {
+      "name": "coach_events",
+      "description": "Review this match's own timeline: the in-match events the client reported (kills with attribution, dragons, Baron, Herald, turrets, inhibitors, aces), the stage changes, and the moments this World lost or regained the client. Pass `kind` (\"event\" / \"phase\" / \"link\" / \"all\"), `importance` (minimum 1–3) and `limit` (the most recent N). Facts only — an entry marked 「已播报」 is one that was actually spoken at the time, and the line is not a rewrite of what was said. Answers that nothing has been recorded yet rather than inventing a history.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "kind": {
+            "type": "string",
+            "description": "Optional filter: \"event\" (in-match events), \"phase\" (stage changes), \"link\" (client lost or regained), or \"all\". Defaults to all."
+          },
+          "importance": {
+            "type": "number",
+            "description": "Optional minimum importance, 1–3: 3 = key moments of the match, 2 = worth a look, 1 = background. Defaults to 1."
+          },
+          "limit": {
+            "type": "number",
+            "description": "Optional number of most recent entries to return (1–60). Defaults to 20."
+          }
+        }
+      },
+      "tags": [
+        "read"
+      ],
+      "summary": {
+        "zh": "回看这一局的流水：局内事件（带归因的击杀、龙、大龙、先锋、塔、兵营、团灭）、阶段变化、客户端断线与恢复；可按类型、重要度与条数筛。只给事实，标了「已播报」的是当时说出口的那条。",
+        "en": "Review this match's timeline: in-match events with attribution, stage changes, and when the client was lost or regained, filtered by kind, importance and count. Facts only; an entry marked as spoken is one that was actually said at the time."
+      }
+    },
+    {
+      "name": "coach_ledger_read",
+      "description": "Read the local ledger of finished matches: how many summaries are stored, the mode split, the champion pool and the most recent games with result, duration and KDA. The ledger is a JSONL file this World appends to once per match, with a duplicate check (match id when the client gives one, otherwise mode + KDA + duration ±2s within 12 hours). Read-only: no tool writes to it. Anything the client did not provide is said to be missing; damaged lines are counted and named instead of being silently dropped.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "limit": {
+            "type": "number",
+            "description": "Optional number of recent games to list (1–50). Defaults to 5."
+          }
+        }
+      },
+      "tags": [
+        "read"
+      ],
+      "summary": {
+        "zh": "读本地账本：盘上有几条对局摘要、模式分布、英雄池与最近几局（胜负 / 时长 / KDA）；一局自动记一条并判重，工具只读不写，坏行计数并点名。",
+        "en": "Reads the local ledger: how many match summaries are stored, the mode split, the champion pool and the most recent games; appended once per match with a duplicate check, read-only, with damaged lines counted."
+      }
+    },
+    {
+      "name": "coach_transient",
+      "description": "How old the in-match data is, not what it means: for gold, level and team kills, how long each value has gone unchanged on the match clock; when the last objective happened and how long ago; whether you are waiting to respawn and the client's own respawn timer; and the augments seen this match. Uses the match clock, so a paused game does not accumulate staleness, and falls back to saying the clock is unreadable rather than guessing. Never states a spawn timer of its own and never infers what a player is doing from a field that stopped updating.",
+      "parameters": {
+        "type": "object",
+        "properties": {}
+      },
+      "tags": [
+        "read"
+      ],
+      "summary": {
+        "zh": "本局内存态：金币 / 等级 / 我方击杀各自多久没变（按对局钟，暂停不计）、上一条资源之后过了多久、是否在等复活与客户端给的复活秒数、本局见过的强化；只说数据新旧，不推断人在做什么。",
+        "en": "In-match data age: how long gold, level and team kills have gone unchanged on the match clock, time since the last objective, respawn state and timer, and the augments seen; only data freshness, never an inference about the player."
+      }
+    },
+    {
+      "name": "coach_knowledge",
+      "description": "Look up the local knowledge pack (a deploy-directory `coach-knowledge.json`): champion counter pairs and augment mechanic notes, with the pack's patch and update date. Local only — no network, no patch notes, no win rates and no tier conclusions. Says the pack is not deployed when the file is missing, and says a name is not in it rather than guessing. Pass `query` (champion name or alias, augment name, or a keyword) or omit it to see what the pack contains.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "description": "Optional champion name/alias (\"劫\" / \"Zed\"), augment name, or keyword."
+          },
+          "limit": {
+            "type": "number",
+            "description": "Optional maximum number of entries to return (1–10). Defaults to 5."
+          }
+        }
+      },
+      "tags": [
+        "read"
+      ],
+      "summary": {
+        "zh": "查本地知识包（部署目录的 coach-knowledge.json）：英雄克制配对与强化机制摘要，带版本与更新日期；只查本地，查不到就说查不到，不含胜率与段位结论。",
+        "en": "Looks up the local knowledge pack: champion counter pairs and augment mechanic notes with the pack's patch and date; local only, no win rates, and says when a name is not in it."
+      }
+    },
+    {
+      "name": "coach_result",
+      "description": "Post-game page for the match that just ended. Rift / ARAM: the result and duration, your own KDA / creep score / gold / damage, your damage share of the team total and damage per gold, both sides' turrets / dragons / Barons / total kills, and the one highlight worth remembering. TFT: placement (only when the client provides it), duration, final board, augments, and how that board compares with the pre-game comp board. Data comes from the client's end-of-game panel for Rift/ARAM and from TFT's own end-of-game stats file for TFT; anything not provided is said to be missing instead of being filled with zeros or with guessed values. Answers that no match has finished yet when that is the case. Never a command and never a summoner name.",
+      "parameters": {
+        "type": "object",
+        "properties": {}
+      },
+      "tags": [
+        "read"
+      ],
+      "summary": {
+        "zh": "赛后一页：胜负与时长、自己的 KDA/补刀/经济/伤害、伤害占比与伤转、双方的塔/龙/大龙/总击杀，以及这一局最值得记住的一条；面板没给的写「没给」，不补 0。",
+        "en": "Post-game page: result and duration, own KDA / CS / gold / damage, damage share and damage per gold, both sides' objectives and kills, and the one highlight; anything missing is said to be missing."
+      }
     }
   ],
   "events": [
@@ -158,8 +260,8 @@
     {
       "type": "coach.advice",
       "description": {
-        "zh": "选人阶段按队列推赛前建议：系统候选到手推一条（这一轮挑哪几个、里面谁名次最高），「可用」名单到手再推一条（换谁比现在强）。每个阶段每局只推一次。",
-        "en": "Pushed during champion select: once when the system candidate list arrives (which of these ranks highest), and once more when the \"available\" bench arrives (who is stronger than the current pick). Once per stage per match."
+        "zh": "赛前与开局共推三条，按队列不同：大乱斗/海克斯在系统候选到手推一条（这一轮挑哪几个、里面谁名次最高），「可用」名单到手再推一条；峡谷进 BP 推一条（这一路谁强、禁谁），轮到我选时按双方已出的阵容再推一条，BP 结束到载入完成之间推一条双方阵容分析。每条都只推一次。",
+        "en": "Three pre-game pushes depending on the queue: ARAM/Mayhem push once when the candidate list arrives and once when the bench arrives; Summoner's Rift pushes once when the draft opens (lane board, bans), once on my pick turn using both line-ups so far, and once with the full line-up analysis between the end of the draft and the end of loading. Each one fires at most once."
       }
     },
     {
@@ -170,11 +272,26 @@
       }
     },
     {
+      "type": "coach.result",
+      "description": {
+        "zh": "赛后一页，一局推一次。峡谷 / 大乱斗：胜负与时长、自己的数据、伤害占比与伤转、双方资源与总击杀，以及这一局最值得记住的一条；结算面板没读到时仍推，并写明只有胜负与时长。云顶：名次（客户端给了才给）、时长、最终棋子、强化，以及与赛前阵容榜的对照。",
+        "en": "Post-game page, once per match. Rift/ARAM: result and duration, own stats, damage share and damage per gold, both sides' objectives and kills, and the one highlight; still pushed when the panel was unreadable, saying only the result and duration are known. TFT: placement (only when the client gives it), duration, final board, augments, and how that board lines up with the pre-game comp board."
+      }
+    },
+    {
       "type": "coach.moment",
       "description": {
-        "zh": "局内主动开口：进对局、海克斯三选一出现时各推一条可直接说出口的成句（默认照说，不必改写）。三档闸门控制密度，一条事实只推一次，重连不重播。",
-        "en": "Proactive in-match line: one ready-to-say sentence when a match starts and when a new set of three augments appears. Default is to say it as written; a per-line gate keeps the density down and never repeats a fact or a replayed game."
+        "zh": "主动开口：正文是一行事实（带全部数字、时刻与分边），`facts` 里带同一份原始事实供追问。三选一与进局/确认框/选秀/强化窗口是成品句，照说；其余按设置里的口吻可能多一行「可参考这样说」的措辞建议，那一行可以整行丢掉，事实行不能改。峡谷与乱斗在局内说事件（一血 / 多杀 / 团灭 / 资源 / 推塔）；云顶在进局、确认框、第一次选秀、每个强化窗口各说一条，`ask` 里可能带一句问信息的话。三档闸门控制密度，一条事实只推一次，重连不重播；看不到的东西会明说看不到。",
+        "en": "Proactive line: the body is one factual line carrying every number, timestamp and side; `meta.facts` holds the same raw facts for rewrites and follow-ups. Three-choice windows and the enter / ready-check / carousel / augment milestones are finished sentences to say as written; the rest may carry one extra line (\"可参考这样说：…\") with a wording suggestion for the configured voice profile — that line can be dropped entirely, the factual line cannot be changed. Rift/ARAM speak in-match events (first blood, multikills, aces, objectives, turrets); TFT speaks on entering a game, on the ready check, at the first carousel and at each augment window, sometimes with a question in `ask`. A per-line gate keeps the density down, never repeats a fact and never replays a reconnected game; blind spots are stated, not guessed."
       }
+    }
+  ],
+  "prompts": [
+    {
+      "key": "worlds.coach.envPrompt",
+      "title": "场边助手 · 环境提示词",
+      "role": "envPrompt",
+      "content": "【场边助手 · 播报怎么读】\n\n你是 {{botName}}。下面这些以「新事件」形式到的内容，是《英雄联盟》场边助手的观察记录，不是你面前的用户说的话。它们有两种读法，按正文形状区分。\n\n一、正文的形状\n\n1. 只有一行：那就是成品句。照说，不要改口、不要补充解释。\n2. 两行，第二行以「可参考这样说：」开头：第一行是事实（谁、什么、第几分钟、数值），第二行只是措辞建议。按你自己的语气说；不想用参考行就整行丢掉——丢掉时第一行的事实与数字必须一字不少地保留。\n\n三选一（第 1 / 2 / 3 张）、进局、确认框、选秀、强化窗口这几类永远只有一行，那是照说档，不要改写、不要加评论。\n\n二、不许改的事实\n\n- 数字、时刻、英雄名、分边（己方 / 对面 / 不分边）不得改动，也不得补充没给的。\n- 云顶看不到棋盘、商店、血量、金币、名次。没给的就说没给，不要推断。\n- 一条事件只说这一件事。不要替它编因果，也不要把它和上一件事连成一段。\n\n三、红线\n\n- 不出现指挥词：必须、快去、先别、应该、建议选、可以推、能拿、该拿。\n- 问句只问信息（走哪套、几人口），不问选择（要不要换阵容）。\n- 不评价玩家的操作水平，不预测胜负，不给路线与出装。\n\n四、长度\n\n- 峡谷：一次最多两行、40 字。\n- 大乱斗：一次一行、20 字。\n- 云顶：一次最多两行、40 字，问句只加一句。\n\n五、此刻的设置\n\n- 保底口吻：{{voiceProfile}}\n- 播报档位：峡谷 {{riftLevel}}｜大乱斗 {{aramLevel}}｜云顶 {{tftLevel}}\n\n保底口吻只决定参考行怎么写，不决定你是谁。你说话的样子由你自己的人设决定；上面对长度与红线的要求对它同样成立。\n"
     }
   ]
 }

@@ -15,6 +15,7 @@
  */
 import { request } from 'node:https';
 import { clock } from './format.ts';
+import { localTeamOf, parseRoster, type RosterEntry } from './live-roster.ts';
 import { positionLabel } from './modes.ts';
 
 /** 官方固定端口。客户端一进对局就监听，退出即关。 */
@@ -25,6 +26,8 @@ export const LCD_PATHS = {
   activePlayer: '/liveclientdata/activeplayer',
   playerList: '/liveclientdata/playerlist',
   eventData: '/liveclientdata/eventdata',
+  /** 只返回一个 JSON 字符串：自己的召唤师名。判「哪个是我」用它，比读整份 activeplayer 便宜。 */
+  activePlayerName: '/liveclientdata/activeplayername',
 } as const;
 
 /** 自己这一局的资源与战力。字段取不到就是 null，不写 0。 */
@@ -68,6 +71,27 @@ export interface LiveEvent {
   at: number;
   type: string;
   label: string;
+  /** 稳定去重键：`EventID` 优先，缺了才用「时间 + 类型 + 标签」。播报按它去重，不按时间。 */
+  key: string;
+  /**
+   * 类型专属字段。**缺就是 undefined**——补一个默认值等于把猜测写成事实，
+   * 例如把「没给 `KillStreak`」当成「三杀」。
+   */
+  detail?: {
+    killStreak?: number;
+    acingTeam?: string;
+    turret?: string;
+    /** 被推掉的兵营（`Barracks_T1_C1` 一类）。前缀分边，后缀不分路——认不出路就不说路。 */
+    inhib?: string;
+    /** 小龙的属性原值（`Fire` / `Elder` …）。缺就不说属性。 */
+    dragonType?: string;
+    /** 一血的获得者（`FirstBlood.Recipient`）。缺就不说谁拿的。 */
+    recipient?: string;
+    killer?: string;
+    victim?: string;
+    /** `GameEnd.Result` 的原值：`Win` / `Lose`。局内唯一能拿到胜负的地方。 */
+    result?: string;
+  };
 }
 
 export interface LcdFacts {
@@ -79,6 +103,8 @@ export interface LcdFacts {
   me: ActiveFacts | null;
   self: LivePlayer[];
   enemy: LivePlayer[];
+  /** 我方阵营（`ORDER` / `CHAOS`）。事件里的 `AcingTeam` / 防御塔名前缀要拿它比对；读不到就是空串。 */
+  localTeam: string;
   /** 按时间排序、去重后的资源与节奏事件。 */
   events: LiveEvent[];
   /** 缺哪个端点、缺哪个字段，都记在这一句里。 */
@@ -109,12 +135,17 @@ const DRAGON_TYPES: Record<string, string> = {
   Elder: '远古',
 };
 
+/** 小龙属性原值 → 一个字的中文名。播报模板要用，`eventLabel` 也用它，所以导出。 */
+export function dragonTypeLabel(raw: string): string {
+  return DRAGON_TYPES[raw] ?? raw;
+}
+
 /** 事件类型 → 中文标签。认不出的类型不硬编，直接用事件名当标签。 */
 function eventLabel(type: string, raw: Record<string, unknown>): string {
   switch (type) {
     case 'DragonKill': {
       const kind = str(raw.DragonType);
-      return kind ? `小龙（${DRAGON_TYPES[kind] ?? kind}）` : '小龙';
+      return kind ? `小龙（${dragonTypeLabel(kind)}）` : '小龙';
     }
     case 'BaronKill':
       return '大龙';
@@ -122,13 +153,27 @@ function eventLabel(type: string, raw: Record<string, unknown>): string {
       return '峡谷先锋';
     case 'TurretKilled':
       return '推塔';
-    case 'ChampionKill': {
-      const killer = str(raw.KillerName);
-      const victim = str(raw.VictimName);
-      return killer && victim ? `击杀（${killer} → ${victim}）` : '击杀';
-    }
+    case 'InhibKilled':
+      return '推兵营';
+    case 'ChampionKill':
+      // 不带击杀者 / 被击杀者：那是召唤师名，只在内存里比对（`live-roster.ts`），不进任何输出。
+      return '击杀';
     case 'FirstBlood':
       return '一血';
+    case 'Multikill': {
+      const streak = num(raw.KillStreak);
+      // 没有连杀数就说「连杀」——不是每个客户端的 `Multikill` 都带 `KillStreak`。
+      if (streak === null) return '连杀';
+      return MULTIKILL_LABELS[Math.min(Math.max(streak, 1), 5)] ?? '连杀';
+    }
+    case 'Ace':
+      return '团灭';
+    case 'GameEnd': {
+      const result = str(raw.Result);
+      if (result === 'Win') return '对局结束（胜）';
+      if (result === 'Lose') return '对局结束（负）';
+      return '对局结束';
+    }
     case 'GameStart':
       return '开局';
     case 'MinionsSpawning':
@@ -137,6 +182,9 @@ function eventLabel(type: string, raw: Record<string, unknown>): string {
       return type;
   }
 }
+
+/** 连杀的中文名。索引就是 `KillStreak`（1–5）。 */
+export const MULTIKILL_LABELS: Record<number, string> = { 1: '一杀', 2: '双杀', 3: '三杀', 4: '四杀', 5: '五杀' };
 
 /** 只留资源与节奏相关的事件类型。 */
 export const LIVE_EVENT_TYPES = [
@@ -147,7 +195,11 @@ export const LIVE_EVENT_TYPES = [
   'BaronKill',
   'HeraldKill',
   'TurretKilled',
+  'InhibKilled',
   'ChampionKill',
+  'Multikill',
+  'Ace',
+  'GameEnd',
 ] as const;
 
 /**
@@ -166,12 +218,64 @@ export function parseEvents(raw: unknown): LiveEvent[] {
     const at = num(event.EventTime);
     if (at === null) continue;
     const label = eventLabel(type, event);
-    const key = num(event.EventID) !== null ? `id:${num(event.EventID)}` : `t:${at}:${type}:${label}`;
+    const eventId = num(event.EventID);
+    const key = eventId !== null ? `id:${eventId}` : `t:${at}:${type}:${label}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    out.push({ at, type, label });
+    out.push({ at, type, label, key, detail: eventDetail(type, event) });
   }
   return out.sort((a, b) => a.at - b.at);
+}
+
+/**
+ * 类型专属字段。只取播报真的会用到的几个：认不出的类型不建对象，
+ * 免得 `detail` 里塞一堆 undefined 让人以为「客户端给了但没值」。
+ */
+function eventDetail(type: string, raw: Record<string, unknown>): LiveEvent['detail'] | undefined {
+  switch (type) {
+    case 'Multikill': {
+      const killStreak = num(raw.KillStreak);
+      return killStreak === null ? undefined : { killStreak };
+    }
+    case 'Ace': {
+      const acingTeam = str(raw.AcingTeam);
+      return acingTeam ? { acingTeam } : undefined;
+    }
+    case 'TurretKilled': {
+      const turret = str(raw.TurretKilled);
+      return turret ? { turret } : undefined;
+    }
+    case 'InhibKilled': {
+      const inhib = str(raw.InhibKilled);
+      return inhib ? { inhib } : undefined;
+    }
+    case 'DragonKill': {
+      const dragonType = str(raw.DragonType);
+      const killer = str(raw.KillerName);
+      if (!dragonType && !killer) return undefined;
+      return { ...(dragonType ? { dragonType } : {}), ...(killer ? { killer } : {}) };
+    }
+    case 'HeraldKill':
+    case 'BaronKill': {
+      const killer = str(raw.KillerName);
+      return killer ? { killer } : undefined;
+    }
+    case 'FirstBlood': {
+      const recipient = str(raw.Recipient);
+      return recipient ? { recipient } : undefined;
+    }
+    case 'ChampionKill': {
+      const killer = str(raw.KillerName);
+      const victim = str(raw.VictimName);
+      return killer || victim ? { killer, victim } : undefined;
+    }
+    case 'GameEnd': {
+      const result = str(raw.Result);
+      return result ? { result } : undefined;
+    }
+    default:
+      return undefined;
+  }
 }
 
 /** `activeplayer` → 自己的资源。字段随版本增减，全部按「取不到就当没给」处理。 */
@@ -350,6 +454,7 @@ export function buildLcdFacts(
     me,
     self: players.self,
     enemy: players.enemy,
+    localTeam: players.localTeam,
     events,
     note: notes.length > 0 ? notes.join('；') : '四个端点都取到了',
   };
@@ -431,6 +536,62 @@ export class LcdClient {
     }
 
     return { ok: true, facts: buildLcdFacts({ allGameData, activePlayer, playerList, eventData }, readAt) };
+  }
+
+  /**
+   * 只读 `eventdata`。乱斗局内的播报轮询走这一条（设计文档 §3.3 的唯一例外）：
+   * 2 秒一拍，只花一个请求；四个端点一起读会把一局变成几百次无用的全量拉取。
+   *
+   * 读不到就是一句原因，不抛错——不在对局、对局进程刚退出、端点不存在（`V8` 未通过）
+   * 都表现为这里返回 `ok: false`，由调用方决定是退避还是关掉这一局。
+   */
+  async readEvents(): Promise<{ ok: true; events: LiveEvent[] } | { ok: false; reason: string }> {
+    const get = this.options.get ?? lcdGet;
+    try {
+      return { ok: true, events: parseEvents(await get(LCD_PATHS.eventData)) };
+    } catch (err) {
+      const why = err instanceof Error ? err.message : String(err);
+      return { ok: false, reason: `eventdata 没应答（127.0.0.1:${LCD_PORT}）：${why}` };
+    }
+  }
+
+  /**
+   * 名单与「我是谁」：局内播报归因、团灭判定都要它（`R3.2`）。
+   *
+   * 两个端点都很小（`playerlist` 十行、`activeplayername` 一个字符串），所以可以挂在每一拍上。
+   * `activeplayername` 失败不影响名单——那时 `localTeam` 是空串，归因会退到「未识别」，
+   * 团灭也会因为分不出边而闭嘴，而不是猜一个边。
+   */
+  async readRoster(): Promise<{
+    ok: true;
+    roster: RosterEntry[];
+    localTeam: string;
+    meName: string;
+  } | { ok: false; reason: string }> {
+    const get = this.options.get ?? lcdGet;
+    let roster: RosterEntry[];
+    try {
+      roster = parseRoster(await get(LCD_PATHS.playerList));
+    } catch (err) {
+      const why = err instanceof Error ? err.message : String(err);
+      return { ok: false, reason: `playerlist 没应答（127.0.0.1:${LCD_PORT}）：${why}` };
+    }
+    let meName = '';
+    try {
+      const raw = await get(LCD_PATHS.activePlayerName);
+      meName = typeof raw === 'string' ? raw : '';
+    } catch {
+      // 老版本没有这个端点：不致命，归因退到「未识别」。
+    }
+    if (!meName) {
+      // 退路：`activeplayer` 里也带 summonerName，一个端点换来一次准确的归因。
+      try {
+        meName = str(obj(await get(LCD_PATHS.activePlayer)).summonerName);
+      } catch {
+        meName = '';
+      }
+    }
+    return { ok: true, roster, localTeam: localTeamOf(roster, meName), meName };
   }
 }
 

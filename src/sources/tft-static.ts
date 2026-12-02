@@ -189,4 +189,12 @@ export class TftStaticSource {
     if (this.failure) return `静态资料没取到：${this.failure}`;
     return this.book ? this.book.note : '还没取过静态资料';
   }
+
+  /**
+   * 已经加载过的那一份，不发请求。局末一页把 `DA_` id 换成中文名用它：结算时不该为了几个
+   * 名字去取 24MB；没加载过就让那一行写「资料表未收录」。
+   */
+  cached(): TftStaticBook | null {
+    return this.book;
+  }
 }

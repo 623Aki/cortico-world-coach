@@ -27,6 +27,21 @@ export function unitText(apiName: string, book: TftStaticBook | null): string {
   return unit.cost === null ? unit.name || apiName : `${unit.name}（${unit.cost} 费）`;
 }
 
+/**
+ * 头像 id → 英雄资源别名，用来在**不联网**的情况下把 `DA_` id 换成中文名。
+ *
+ * 云顶的弈子就是英雄，客户端自带的 `champion-summary.json` 里已经有中文名；而 CommunityDragon
+ * 那份静态资料（24MB）在没开过阵容榜时是空的，局末一页于是只能印 `DA_18_Lillia（资料表未收录）`。
+ * 这条退路不发一个请求，代价是认不出非英雄单位（`DA_Sentinel18`、羁绊 id）——那些仍然说未收录。
+ *
+ *   `DA_18_Cassiopeia`   → `Cassiopeia`
+ *   `DA_Fiddlesticks18`  → `Fiddlesticks`
+ *   `DA_18_GnarSmall`    → `GnarSmall`（英雄表里没有，自然会落到「未收录」）
+ */
+export function unitAlias(apiName: string): string {
+  return apiName.replace(/^DA_/, '').replace(/^\d+_/, '').replace(/\d{2}$/, '');
+}
+
 /** 段位参数 → 给人看的一句话。列表是从高到低写的，所以「及以上」取最后那个。 */
 export function rankText(ranks: string): string {
   if (ranks === ALL_RANKS) return '全部段位';

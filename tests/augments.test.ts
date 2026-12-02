@@ -130,4 +130,35 @@ describe('AugmentSource', () => {
     await source.load();
     expect(fetchJson.mock.calls.length).toBe(afterFirst + 1);
   });
+
+  it('失败后进入冷却：冷却期内不再发请求，错误只留一条', async () => {
+    let now = 1_000_000;
+    const fetchJson = vi.fn(async () => {
+      throw new Error('offline');
+    });
+    const source = new AugmentSource({ fetchJson, now: () => now });
+
+    const first = await source.load();
+    expect(fetchJson.mock.calls.length).toBe(2);
+    // 同一来源的失败只留最后一条，重复 load 不会一行一行地堆。
+    expect(first.note.match(/资料表：offline/g)).toHaveLength(1);
+    expect(first.note.match(/榜单：offline/g)).toHaveLength(1);
+    expect(first.note).toContain('秒后再试');
+
+    const second = await source.load();
+    expect(fetchJson.mock.calls.length).toBe(2);
+    expect(second.note.match(/资料表：offline/g)).toHaveLength(1);
+
+    now += 61_000;
+    await source.load();
+    expect(fetchJson.mock.calls.length).toBe(4);
+  });
+
+  it('并发的 load 合并成一次刷新（页面刷新不叠请求）', async () => {
+    const fetchJson = vi.fn(async (url: string) => (url.includes('gtimg') ? KIWI : rankPayload(RECORDS)));
+    const source = new AugmentSource({ fetchJson });
+    await Promise.all([source.load(), source.load(), source.load()]);
+    // 两个 URL 各一次，而不是三倍。
+    expect(fetchJson.mock.calls.length).toBe(2);
+  });
 });

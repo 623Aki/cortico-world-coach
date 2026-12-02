@@ -3,7 +3,7 @@
  *
  * 三条分支的取数与口径不同，所以分成三组函数，不做成一个万能入口：
  *   大乱斗 / 海克斯 → 我方可选 = 我当前 + 备战席 + 队友手上；依据是 aramhex 英雄榜
- *   排位 / 匹配     → 只给结构事实（位置空缺 + 客户端职业标签计数），峡谷没有可信胜率源
+ *   排位 / 匹配     → 我这一路的强弱与禁用参考，依据是 101 的峡谷分路榜；阵容结构单独一段
  *   局内            → 双方英雄各自的名次，供模型自己判断，不生成打法
  *
  * 共同前提：赛前对面取不全——大乱斗对面不公开，排位对面锁定后才出现。所以推荐一律以我方为视角，
@@ -17,6 +17,7 @@ import type { ChampionBook } from './champions.ts';
 import { percent } from './format.ts';
 import { positionLabel } from './modes.ts';
 import type { AramhexCatalog, HeroStat } from './sources/aramhex.ts';
+import { laneLabel, type RiftHeroStat, type RiftRankCatalog } from './sources/rift-rank.ts';
 
 /** 我方可选里的一个英雄，`from` 记录它从哪儿来的，分组的时候要用。 */
 export interface PoolEntry {
@@ -200,46 +201,260 @@ export function poolLines(pool: ChampionPool, catalog: AramhexCatalog | null): s
 /** 客户端职业标签里，可以算作「前排」的那两个。标签不等于实际出装，所以要一起说明。 */
 const FRONT_LINE_ROLES = ['tank', 'fighter'];
 
+/** BP 的两种视角：开局讲「这一路谁强、禁谁」；轮到我时讲「按双方现在已出的阵容挑谁」。 */
+export type BanPickFocus = 'draft' | 'pick';
+
 function roleNames(players: readonly ChampSelectPlayer[], role: string): string[] {
   return players.filter((player) => player.roleTags.includes(role)).map((player) => player.championName || `id ${player.championId}`);
 }
 
 /**
- * 排位 / 匹配的阵容结构。只数客户端给的职业标签，不推断伤害类型、不引用任何胜率：
- * 峡谷这一档没有可信的公开胜率源（M3.1），编一个数字比不给更有害。
+ * 「对面这一手谁在榜上被标着克制」。
+ *
+ * 只比同一路：101 的克制字段是分路内统计的，拿上路的数据去说中路是错的。对面这一路还没锁就
+ * 返回空数组——没有对手就没有对位，不按「对面最强的那个」凑一句。
+ */
+function counterLines(
+  select: ChampSelectFacts,
+  board: { rows: RiftHeroStat[] },
+  nameOf: (id: number) => string,
+  taken: ReadonlySet<number>,
+): string[] {
+  const local = select.self.find((player) => player.isLocal) ?? null;
+  const position = local?.position ?? '';
+  if (!position) return [];
+  const opponent = select.enemy.find((player) => player.position === position && player.championId !== null && player.locked);
+  if (!opponent || opponent.championId === null) return [];
+  const enemyId = opponent.championId;
+  const enemyName = opponent.championName || nameOf(enemyId);
+  const rows = board.rows.filter((row) => row.counters.includes(enemyId) && !taken.has(row.championId));
+  if (rows.length === 0) {
+    return [`· 对面${positionLabel(position)}已锁 ${enemyName}：本路榜上没有标着克制它的英雄——榜没给，不等于打不过`];
+  }
+  return [
+    `· 对面${positionLabel(position)}已锁 ${enemyName}：本路榜上标着克制它、还没被禁的 ${rows
+      .slice(0, 3)
+      .map((row) => `${nameOf(row.championId)}（第 ${row.rank}，胜率 ${percent(row.win)}）`)
+      .join('、')}——榜单自己的克制字段，只对同一路成立`,
+  ];
+}
+
+/**
+ * 「己方还缺什么」→ 榜上还拿得到谁。
+ *
+ * 只看两个缺口：前排（坦克 / 战士标签）与法术（法师标签）。标签不等于实际出装，所以措辞是
+ * 「还没有这个标签」，不是「没有前排」。缺哪条说哪条，两条都缺就两条都说，一条不缺就一条不说。
+ */
+function gapLines(
+  select: ChampSelectFacts,
+  board: { rows: RiftHeroStat[] },
+  nameOf: (id: number) => string,
+  taken: ReadonlySet<number>,
+  book: ChampionBook | null,
+): string[] {
+  if (!book) return [];
+  const picked = select.self.filter((player) => player.championId !== null);
+  if (picked.length === 0) return [];
+  const roles = new Set(picked.flatMap((player) => player.roleTags));
+  const out: string[] = [];
+  const has = (row: RiftHeroStat, tags: readonly string[]): boolean =>
+    (book.byId(row.championId)?.roles ?? []).some((role) => tags.includes(role));
+
+  if (!FRONT_LINE_ROLES.some((role) => roles.has(role))) {
+    const rows = board.rows.filter((row) => !taken.has(row.championId) && has(row, FRONT_LINE_ROLES));
+    out.push(
+      rows.length > 0
+        ? `· 己方还没有坦克或战士标签：榜上还没被禁的前排有 ${rows
+            .slice(0, 3)
+            .map((row) => `${nameOf(row.championId)}（第 ${row.rank}）`)
+            .join('、')}`
+        : '· 己方还没有坦克或战士标签；这一路榜上也没剩前排，名单给不出',
+    );
+  }
+  if (!roles.has('mage')) {
+    const rows = board.rows.filter((row) => !taken.has(row.championId) && has(row, ['mage']));
+    if (rows.length > 0) {
+      out.push(
+        `· 己方还没有法师标签：榜上还没被禁的法师有 ${rows
+          .slice(0, 3)
+          .map((row) => `${nameOf(row.championId)}（第 ${row.rank}）`)
+          .join('、')}`,
+      );
+    }
+  }
+  return out;
+}
+
+/**
+ * 峡谷 BP 的禁用与选择参考（`R2.5`）。
+ *
+ * 数据来自 101 的分路榜（`sources/rift-rank.ts`），所以这一段只做三件事：
+ *   1. 把我这一路的强弱摆出来（榜前五）；
+ *   2. 回答「我现在这个英雄在本路排第几」；
+ *   3. 给两组可以自己筛的名单——还没被禁的榜上最强、还没被禁的禁用率最高。
+ *
+ * `focus === 'pick'`（轮到我这手）换一套内容：榜前五与禁用率不再有用（禁人已经结束），
+ * 改成「对面这一手谁克制」与「己方缺什么标签、榜上还剩谁」。两套都不写「禁 A、选 B」
+ * （`R2.4`）：这是赛前静态数据的陈列，不是代做决策。
+ *
+ * 已经禁掉、已经锁掉的英雄从名单里剔掉，否则说出来的名字在界面上已经点不了了。
+ * `catalog` 为 null 时返回空数组，由建议层统一说「榜没取到」。
+ */
+export function riftBanPickLines(
+  select: ChampSelectFacts | null,
+  catalog: RiftRankCatalog | null,
+  book: ChampionBook | null,
+  focus: BanPickFocus = 'draft',
+): string[] {
+  const board = catalog?.board ?? null;
+  if (!board || board.rows.length === 0) return [];
+
+  const nameOf = (championId: number): string => book?.byId(championId)?.name || `id ${championId}`;
+  const live = catalog as RiftRankCatalog;
+
+  const lines: string[] =
+    focus === 'pick'
+      ? [`峡谷英雄榜（${laneLabel(board.lane)}榜，按现在已出的阵容，不是指令）：`]
+      : [`峡谷英雄榜（${laneLabel(board.lane)}榜，不是指令）：`];
+
+  if (focus === 'draft') {
+    lines.push(
+      `· 榜前五：${live
+        .top(5)
+        .map((row) => `${nameOf(row.championId)}（${row.tier || '档位未给'}，胜率 ${percent(row.win)}）`)
+        .join('、')}`,
+    );
+    if (!select) {
+      lines.push('· 还没进选人会话，所以只给榜，不给禁用与选择的名单');
+      return lines;
+    }
+  } else if (!select) {
+    return lines;
+  }
+
+  // 已禁 + 已锁：这两类英雄在界面上已经点不了了，名单里必须剔掉。
+  const taken = new Set<number>([...select.bansSelf, ...select.bansEnemy]);
+  for (const player of [...select.self, ...select.enemy]) {
+    if (player.championId !== null) taken.add(player.championId);
+  }
+  const free = board.rows.filter((row) => !taken.has(row.championId));
+
+  const local = select.self.find((player) => player.isLocal) ?? null;
+  const mine = local?.championId ?? null;
+  if (mine !== null) {
+    const stat = live.hero(mine);
+    lines.push(
+      stat
+        ? `· 你现在这个 ${nameOf(mine)}：${laneLabel(board.lane)}榜第 ${stat.rank} 名（${stat.tier || '档位未给'}，胜率 ${percent(
+            stat.win,
+          )}，禁用 ${percent(stat.ban)}）`
+        : `· 你现在这个 ${nameOf(mine)}：${laneLabel(board.lane)}榜上没有收录（可能是新英雄或这一路样本太少），不给强弱结论`,
+    );
+  } else if (local) {
+    lines.push(
+      focus === 'pick'
+        ? '· 你这一格还没选：下面是按当前阵容能挑的名字'
+        : '· 你这一格还没选；本路榜前五见上，禁用与选择的名单见下',
+    );
+  }
+
+  // 轮到我这一手：先给「按对面这一手挑谁」「按己方缺口挑谁」，这两条是这一拍最该看的。
+  if (focus === 'pick') {
+    lines.push(...counterLines(select, board, nameOf, taken));
+    lines.push(...gapLines(select, board, nameOf, taken, book));
+  }
+
+  const strongest = free.slice(0, 3);
+  if (strongest.length > 0) {
+    lines.push(
+      `· 还没被禁、也还没被选的榜上最强三个：${strongest
+        .map((row) => `${nameOf(row.championId)}（第 ${row.rank}，胜率 ${percent(row.win)}）`)
+        .join('、')}`,
+    );
+  } else {
+    lines.push('· 榜上的英雄都已经被禁或被选了，这一路的名单给不出');
+  }
+
+  if (focus === 'draft') {
+    const mostBanned = [...free].sort((a, b) => b.ban - a.ban).slice(0, 3);
+    const banned = mostBanned.filter((row) => row.ban > 0);
+    if (banned.length > 0) {
+      lines.push(
+        `· 还没被禁的里面，禁用率最高的三个：${banned
+          .map((row) => `${nameOf(row.championId)}（禁用 ${percent(row.ban)}，胜率 ${percent(row.win)}）`)
+          .join('、')}——对面通常也按这个顺序禁`,
+      );
+    }
+  }
+
+  const enemyLocked = select.enemy.filter((player) => player.championId !== null);
+  if (enemyLocked.length > 0) {
+    const parts = enemyLocked.map((player) => {
+      const stat = live.hero(player.championId);
+      const name = player.championName || nameOf(player.championId as number);
+      return stat ? `${name}（第 ${stat.rank}，胜率 ${percent(stat.win)}）` : `${name}（榜上没收录）`;
+    });
+    lines.push(`· 对面已锁：${parts.join('、')}；这是同一路榜的名次，跨路比较没有意义`);
+  }
+  return lines;
+}
+
+/** 一侧阵容的一句话：前排 / 法师 / 射手各是谁。没有就明说没有，不省略。 */
+function sideStructure(players: readonly ChampSelectPlayer[]): string[] {
+  const picked = players.filter((player) => player.championId !== null);
+  if (picked.length === 0) return ['还没锁人'];
+  const front = FRONT_LINE_ROLES.flatMap((role) => roleNames(picked, role));
+  const mages = roleNames(picked, 'mage');
+  const marksmen = roleNames(picked, 'marksman');
+  const parts: string[] = [];
+  parts.push(front.length > 0 ? `前排 ${[...new Set(front)].join('、')}` : '没有坦克/战士标签');
+  parts.push(mages.length > 0 ? `法师 ${mages.join('、')}` : '没有法师标签');
+  parts.push(marksmen.length > 0 ? `射手 ${marksmen.join('、')}` : '没有射手标签');
+  // 「已选」而不是「已锁」：`championId` 非空也可能只是选中没锁，说成已锁就多了一句猜测。
+  return [`${picked.length} 人已选：${parts.join('；')}`];
+}
+
+/**
+ * 阵容分析（`R2.5` 的赛后一段）：BP 结束到载入完成之间推一次。
+ *
+ * 双方各一句结构，再加三条「还缺什么」：己方缺口、对面对我方的标签威胁、未定位置。
+ * 只数客户端给的职业标签，不推断伤害类型、不引用胜率——强度在上面的分路榜，两件事分开讲
+ * 才不会把「标签」当成「强度」。对面只有锁定后才会出现在会话里，没锁就写没锁，不推测。
  */
 export function riftStructureLines(select: ChampSelectFacts): string[] {
-  const picked = select.self.filter((player) => player.championId !== null);
-  if (picked.length === 0) return ['阵容结构：己方还没选人，没有结构可看。'];
+  const lines: string[] = ['阵容分析（按客户端职业标签统计，标签不等于实际出装）：'];
+  if (select.self.every((player) => player.championId === null) && select.enemy.every((player) => player.championId === null)) {
+    lines.push('· 双方都还没锁人，这一拍没有结构可看');
+    return lines;
+  }
+  lines.push(`· 己方 ${sideStructure(select.self).join('')}`);
+  lines.push(`· 对方 ${sideStructure(select.enemy).join('')}`);
 
-  const lines: string[] = ['阵容结构（按客户端职业标签统计，标签不等于实际出装）：'];
+  const mine = select.self.filter((player) => player.championId !== null);
+  if (mine.length > 0) {
+    const roles = new Set(mine.flatMap((player) => player.roleTags));
+    if (!FRONT_LINE_ROLES.some((role) => roles.has(role))) lines.push('· 己方缺口：没有坦克或战士标签的前排');
+    else if (!roles.has('mage')) lines.push('· 己方缺口：没有法师标签');
+  }
 
-  const front = FRONT_LINE_ROLES.flatMap((role) => roleNames(picked, role));
-  lines.push(
-    front.length > 0
-      ? `· 前排（坦克/战士标签）：${[...new Set(front)].join('、')}`
-      : '· 前排：已选里没有坦克或战士标签',
-  );
-
-  const mages = roleNames(picked, 'mage');
-  lines.push(
-    mages.length === 0
-      ? '· 法师标签：一个都还没有'
-      : mages.length === 1
-        ? `· 法师标签只有一处：${mages[0]}（法术输出是否够，取决于实际出装）`
-        : `· 法师标签 ${mages.length} 处：${mages.join('、')}`,
-  );
-
-  const marksmen = roleNames(picked, 'marksman');
-  lines.push(marksmen.length === 0 ? '· 射手标签：一个都还没有' : `· 射手标签：${marksmen.join('、')}`);
-
-  const supports = roleNames(picked, 'support');
-  if (supports.length === 0) lines.push('· 辅助标签：一个都还没有');
+  const enemy = select.enemy.filter((player) => player.championId !== null);
+  if (enemy.length > 0) {
+    const assassins = roleNames(enemy, 'assassin');
+    const tanks = roleNames(enemy, 'tank');
+    if (assassins.length >= 2) lines.push(`· 对面刺客标签 ${assassins.length} 个：${assassins.join('、')}`);
+    else if (tanks.length >= 2) lines.push(`· 对面坦克标签 ${tanks.length} 个：${tanks.join('、')}`);
+  }
 
   if (select.openPositions.length > 0) {
-    lines.push(`· 还没定人的位置：${select.openPositions.map(positionLabel).join('、')}`);
+    lines.push(`· 己方还没定人的位置：${select.openPositions.map(positionLabel).join('、')}`);
   }
-  lines.push(`· 已选 ${picked.length} 人；对面只有锁定后才出现在会话里，这里不推测`);
+  // 只数会话里真有格子的人：对面只锁了一格时，说「五格都已锁定」就是错的。
+  const unlockedEnemy = select.enemy.filter((player) => player.championId === null).length;
+  lines.push(
+    unlockedEnemy > 0
+      ? `· 双方已选：己方 ${mine.length} 人、对方 ${enemy.length} 人；对方还有 ${unlockedEnemy} 格没锁，锁定后才出现在会话里`
+      : `· 双方已选：己方 ${mine.length} 人、对方 ${enemy.length} 人`,
+  );
   return lines;
 }
 

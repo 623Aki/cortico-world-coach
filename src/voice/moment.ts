@@ -18,6 +18,24 @@ export type MomentWeight = 1 | 2 | 3;
 /** 谁占了便宜。`none` 是「不分边」——不是「不知道」。 */
 export type MomentSide = 'ours' | 'theirs' | 'none';
 
+/**
+ * 话术形态（设计文档 §13.2 / `SH9`）。
+ *
+ * - `verbatim`：正文就是成品句，措辞自由在这类上关闭。抢窗口的句子用它。
+ * - `fact`：第一行是事实（成句），第二行是「可参考这样说」的措辞建议。人格在这里起作用。
+ * - `ledger`：多行字段清单，只给人查，不做人格化。
+ */
+export type SpeechTier = 'verbatim' | 'fact' | 'ledger';
+
+/**
+ * 照说的白名单。**只有这两个**，测试断言「集合之外的一律不是 verbatim」——
+ * 否则图省事把一切都标成照说，就退回了「模板写死」的老状态（§13.2 第一条硬规则）。
+ */
+export const VERBATIM_KINDS: readonly MomentKind[] = ['choice', 'milestone'];
+
+/** 台账档：数据本就不该人格化。 */
+export const LEDGER_KINDS: readonly MomentKind[] = ['result'];
+
 export interface Moment {
   /** 去重键。一局内不清空，换局（`gameId` 变）才清。 */
   id: string;
@@ -25,14 +43,29 @@ export interface Moment {
   kind: MomentKind;
   weight: MomentWeight;
   side: MomentSide;
-  /** 可直接说出口的成句。模型默认照说。 */
+  /** 事实行：可直接说出口的成句（陈述已发生的事 + 最多一句情绪）。 */
   text: string;
+  /**
+   * 参考措辞（`fact` 档才有）。由当前口吻（`voiceProfile`）生成，整行可删——
+   * 删掉之后 `text` 仍是一句完整的、带全部数字与分边的事实。
+   */
+  hint?: string;
+  /** 话术形态。缺省按 `kind` 推（见 `speechOf`），调用方只有特例才显式写。 */
+  speech?: SpeechTier;
   /** 原始事实（谁 / 什么 / 多久 / 数值），供模型自由改写或回答追问。 */
   facts: Record<string, unknown>;
   /** 可选：一句问信息的话（云顶主力，其余线基本不用）。 */
   ask?: string;
   /** 局内时刻 `mm:ss`（客户端口径）。客户端没给时写 `--:--`，不写 `00:00` 冒充。 */
   at: string;
+}
+
+/** 这一条属于哪一档。`speech` 显式写了就用它，否则按 `kind` 推。 */
+export function speechOf(moment: Pick<Moment, 'kind' | 'speech'>): SpeechTier {
+  if (moment.speech) return moment.speech;
+  if (VERBATIM_KINDS.includes(moment.kind)) return 'verbatim';
+  if (LEDGER_KINDS.includes(moment.kind)) return 'ledger';
+  return 'fact';
 }
 
 /**

@@ -7,7 +7,17 @@
 import type { RosterPlayer } from './icreate.ts';
 import type { AramhexCatalog } from './sources/aramhex.ts';
 import type { AugmentCatalog, AugmentInfo } from './sources/augments.ts';
-import { joinNames, percent, slotLabel, sourceLine, versionNote } from './format.ts';
+import { isAnvilDesc, isAnvilName, joinNames, percent, slotLabel, sourceLine, versionNote } from './format.ts';
+
+/**
+ * 这一张是不是锻造器类（`AR10`）。日志名、中文名、效果说明三处任一命中即算：
+ * 三张 `ARAM_Stats*` 的说明写着「获得 N 个【属性锻造器】」，牌名看不出来，说明看得出来。
+ */
+export function isAnvilCandidate(name: string, info: AugmentInfo | null): boolean {
+  if (isAnvilName(name)) return true;
+  if (!info) return false;
+  return isAnvilName(info.apiName) || isAnvilName(info.nameCn) || isAnvilDesc(info.desc);
+}
 
 /** 十人名单分边。`null` 表示没有本地玩家标记，分不出敌我——这时不猜。 */
 export function splitSides(players: readonly RosterPlayer[]): {
@@ -49,6 +59,10 @@ function candidateLine(
     return { text: `${slotLabel(slot)} ${name}（没取到资料表）`, score: null, basis: null };
   }
   const display = info.nameCn || name;
+  // 锻造器：列出来（这是这一轮的事实），但明确说不参与排序，也不给名次——它本来就不是一道题。
+  if (isAnvilCandidate(name, info)) {
+    return { text: `${slotLabel(slot)} ${display}｜锻造器：不参与排序（后期买得到，选它不构成决策）`, score: null, basis: null };
+  }
   const level = info.level === 'prismatic' ? '棱彩' : info.level === 'gold' ? '金' : info.level === 'silver' ? '银' : '';
   const head = level ? `${display}（${level}）` : display;
 
@@ -101,8 +115,11 @@ export function augmentLines(input: AugmentViewInput): string[] {
   const lines: string[] = [`三选一${who}：`];
 
   const scored: Array<{ slot: number; score: number; basis: 'hero' | 'global' }> = [];
+  let anvils = 0;
   candidates.forEach((name, slot) => {
     const info = catalog?.get(name) ?? null;
+    const isAnvil = isAnvilCandidate(name, info);
+    if (isAnvil) anvils += 1;
     const augmentId = info?.id ?? null;
     const heroWin = aramhex && championId !== null && augmentId !== null
       ? aramhex.heroAugment(championId, augmentId)
@@ -112,16 +129,26 @@ export function augmentLines(input: AugmentViewInput): string[] {
     if (line.score !== null && line.basis !== null) scored.push({ slot, score: line.score, basis: line.basis });
   });
 
+  // 三张全是锻造器：这一轮没有题可做。说清楚，而不是硬排一个名次。
+  if (anvils === candidates.length && candidates.length > 0) {
+    lines.push('三张都是锻造器类：不排序、不播报（后期买得到，选哪个都行）。');
+    lines.push(...rosterLines(input.roster));
+    return lines;
+  }
+
   // 只用同一口径比较：英雄内混着全局比，会把「英雄少样本」当成「牌弱」。
+  // 分母用「能参与排序的张数」——锻造器那张永远没有分数，用它当分母会让整轮排不出来。
+  const eligible = candidates.length - anvils;
   for (const basis of ['hero', 'global'] as const) {
     const pool = scored.filter((item) => item.basis === basis);
-    if (pool.length !== candidates.length || pool.length < 2) continue;
+    if (pool.length !== eligible || pool.length < 2) continue;
     const best = pool.reduce((a, b) => (b.score > a.score ? b : a));
     const gap = (best.score - Math.min(...pool.map((item) => item.score))) * 100;
     const scope = basis === 'hero' ? '本英雄口径' : '全局口径';
+    const anvilNote = anvils > 0 ? '（锻造器不参与）' : '';
     lines.push(
-      `${scope}下胜率最高的是 ${slotLabel(best.slot)}${
-        gap < 1.5 ? '，三张差别很小（不到 1.5 个百分点），按手感与阵容选' : `，比最低的高 ${gap.toFixed(1)} 个百分点`
+      `${scope}下胜率最高的是 ${slotLabel(best.slot)}${anvilNote}${
+        gap < 1.5 ? '，可比的几张差别很小（不到 1.5 个百分点），按手感与阵容选' : `，比最低的高 ${gap.toFixed(1)} 个百分点`
       }；这里只排序，不是指令。`,
     );
     break;

@@ -1,5 +1,7 @@
 /** The World's configuration section, and the defaults it starts from. */
 import type { WorldSection } from 'cortico/world.ts';
+import type { VoiceLevel } from './voice/gate.ts';
+import type { VoiceProfileId } from './voice/profiles/types.ts';
 
 export const COACH_ID = 'coach';
 
@@ -23,8 +25,16 @@ export const LOCKFILE_FALLBACKS = [
 export interface CoachConfigSection extends WorldSection {
   /** Absolute path to the client's lockfile; empty tries the known installation paths and then the process arguments. */
   lockfile: string;
-  /** Seconds between two reads of the client's gameflow. */
+  /**
+   * 对局档：局内 / 选人 / 匹配中两次读 gameflow 之间隔几秒（1–30）。
+   *
+   * 只在「有活局要看」时用它；大厅里走 `idlePollSeconds`。两档的取舍见 `polling.ts`。
+   */
   pollSeconds: number;
+  /** 待机档：大厅里没有活局（或客户端没开）时的间隔（1–300 秒）。默认 15。 */
+  idlePollSeconds: number;
+  /** 退避上限：连续「客户端在跑但读不到」时的最大间隔（30–600 秒）。默认 60。 */
+  backoffMaxSeconds: number;
   /** Read this machine's icreate log to see the three ARAM Mayhem choices. Local file only. */
   mayhem: boolean;
   /** Path to that log; empty uses `%LOCALAPPDATA%\icreate-sdk\lol\iCreateLogs\main.log`. */
@@ -54,6 +64,27 @@ export interface CoachConfigSection extends WorldSection {
    * expose this table in its static data, so it is never guessed.
    */
   tftShopOdds: string;
+  /**
+   * 话痨档位（`SH6`）：`off` / `quiet` / `normal` / `chatty`。
+   * `off` 只留 `coach.phase` 与 `coach.gameover`（即不发任何 `coach.moment`）。
+   */
+  voiceLevel: VoiceLevel;
+  /** 按线覆盖 `voiceLevel`；空串表示跟随。三条线各一个，页面上分别写。 */
+  voiceRift: VoiceLevel | '';
+  voiceAram: VoiceLevel | '';
+  voiceTft: VoiceLevel | '';
+  /**
+   * 保底口吻（`SH11`）：`coach` / `teammate` / `tablemate` / `custom`。
+   *
+   * **它不是人格**。人格在 persona，扩展读不到；这里只回答「没有人格、或人格没规定时，
+   * 参考措辞该怎么说」。默认 `coach` = 不加参考行，正文与旧版逐字相同。
+   */
+  voiceProfile: VoiceProfileId;
+  /**
+   * `voiceProfile = custom` 时读哪份话术包：相对部署目录的文件名，默认 `coach-voice.json`。
+   * 只接受文件名（不允许路径分隔符），避免一份配置把读取引到部署目录之外。
+   */
+  voicePack: string;
 }
 
 export function coachDefaults(): CoachConfigSection {
@@ -61,6 +92,8 @@ export function coachDefaults(): CoachConfigSection {
     enabled: false,
     lockfile: '',
     pollSeconds: 2,
+    idlePollSeconds: 15,
+    backoffMaxSeconds: 60,
     mayhem: true,
     mayhemLog: '',
     onlineTables: true,
@@ -68,6 +101,12 @@ export function coachDefaults(): CoachConfigSection {
     autoAcceptDelaySeconds: 0,
     hideAugmentWinRates: false,
     tftShopOdds: '',
+    voiceLevel: 'normal',
+    voiceRift: '',
+    voiceAram: '',
+    voiceTft: '',
+    voiceProfile: 'coach',
+    voicePack: '',
   };
 }
 

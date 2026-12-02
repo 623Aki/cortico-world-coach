@@ -9,6 +9,7 @@ import { parseChampSelect } from '../src/champselect.ts';
 import { parseChampionSummary } from '../src/champions.ts';
 import {
   aramPool,
+  riftBanPickLines,
   inMatchStrengthLines,
   poolLines,
   rankPool,
@@ -16,6 +17,7 @@ import {
   sampleText,
 } from '../src/recommend.ts';
 import { AramhexSource } from '../src/sources/aramhex.ts';
+import { RiftRankSource } from '../src/sources/rift-rank.ts';
 
 const BOOK = parseChampionSummary([
   { id: 1, name: '安妮', alias: 'Annie', roles: ['mage'] },
@@ -116,8 +118,8 @@ describe('我方可选（R2.1）', () => {
   });
 });
 
-describe('阵容结构（R2.2）', () => {
-  it('counts role tags, names the gaps, and quotes no win rate', () => {
+describe('阵容分析（R2.2）', () => {
+  it('两边的标签都数，缺什么直接写缺口，全程不出现胜率', () => {
     const facts = parseChampSelect(
       {
         localPlayerCellId: 0,
@@ -135,15 +137,18 @@ describe('阵容结构（R2.2）', () => {
       BOOK,
     )!;
     const text = riftStructureLines(facts).join('\n');
-    expect(text).toContain('前排：已选里没有坦克或战士标签');
-    expect(text).toContain('法师标签：一个都还没有');
-    expect(text).toContain('射手标签：金克丝');
-    expect(text).toContain('辅助标签：一个都还没有');
-    expect(text).toContain('还没定人的位置：上单、打野、辅助');
+    expect(text).toContain('己方 2 人已选：没有坦克/战士标签；没有法师标签；射手 金克丝');
+    expect(text).toContain('对方 1 人已选：前排 墨菲特');
+    // 缺口只挑一条说，两条都缺时先前排（那句更硬）。
+    expect(text).toContain('己方缺口：没有坦克或战士标签的前排');
+    expect(text).toContain('己方还没定人的位置：上单、打野、辅助');
+    // 对面只锁了一个：不能写成「五格都已锁定」。
+    expect(text).toContain('双方已选：己方 2 人、对方 1 人');
     expect(text).not.toContain('%');
+    for (const banned of ['必须', '应该', '建议选', '该拿']) expect(text).not.toContain(banned);
   });
 
-  it('flags the single mage as one spot, not as a conclusion', () => {
+  it('一方法师就写一处，不当成结论', () => {
     const facts = parseChampSelect(
       {
         myTeam: [
@@ -156,13 +161,15 @@ describe('阵容结构（R2.2）', () => {
       BOOK,
     )!;
     const text = riftStructureLines(facts).join('\n');
-    expect(text).toContain('前排（坦克/战士标签）：墨菲特');
-    expect(text).toContain('法师标签只有一处：安妮');
+    expect(text).toContain('己方 2 人已选：前排 墨菲特；法师 安妮；没有射手标签');
+    // 己方有前排了，缺口不该再报前排。
+    expect(text).not.toContain('己方缺口：没有坦克或战士标签');
   });
 
-  it('says there is nothing to read before anyone has picked', () => {
+  it('一个人都没锁：只说没有结构可看，不编阵容', () => {
     const facts = parseChampSelect({ myTeam: [{ cellId: 0, championId: 0 }], theirTeam: [], actions: [] }, BOOK)!;
-    expect(riftStructureLines(facts)[0]).toContain('己方还没选人');
+    const lines = riftStructureLines(facts);
+    expect(lines.join('\n')).toContain('双方都还没锁人，这一拍没有结构可看');
   });
 });
 
@@ -190,5 +197,61 @@ describe('局内强度（R2.3）', () => {
   it('admits when neither side is on the board', async () => {
     const lines = inMatchStrengthLines([{ championName: 'Nunu' }], [{ championName: 'Sett' }], await source().load(), BOOK);
     expect(lines[0]).toContain('都没收录');
+  });
+});
+
+describe('峡谷 BP 名单（R2.5）', () => {
+  const details = [
+    '1_105_T0_MIDDLE_52.96_5.36_13.72_268,31,75_0_0_0',
+    '2_3_T1_MIDDLE_51.35_6.93_4.4_901,86,91_18_0_0',
+    '3_238_T2_MIDDLE_49.1_6.1_6.1_4_2_0_0',
+  ].join('#');
+
+  async function board(rows = details) {
+    return new RiftRankSource({
+      now: () => Date.UTC(2026, 10, 27),
+      fetchJson: async (url: string) => {
+        if (url.includes('versionlist')) return { data: [{ name: '16.23' }] };
+        return { data: { _fieldValues: { R17960: JSON.stringify({ dtstatdate: '20261126', datadetails: rows }) } } };
+      },
+    }).load('MIDDLE', '16.23.1');
+  }
+
+  function select(overrides: Record<string, unknown> = {}) {
+    return parseChampSelect(
+      {
+        localPlayerCellId: 0,
+        timer: { phase: 'BAN_PICK' },
+        bans: { myTeamBans: [], theirTeamBans: [] },
+        myTeam: [{ cellId: 0, championId: 238, assignedPosition: 'MIDDLE' }],
+        theirTeam: [],
+        actions: [],
+        ...overrides,
+      },
+      BOOK,
+    );
+  }
+
+  it('lists the board even before the session is readable', async () => {
+    const lines = riftBanPickLines(null, await board(), BOOK);
+    expect(lines[0]).toContain('中路榜');
+    expect(lines.join('\n')).toContain('只给榜');
+  });
+
+  it('removes banned and locked champions from both lists', async () => {
+    const lines = riftBanPickLines(select({ bans: { myTeamBans: [105], theirTeamBans: [] } }), await board(), BOOK);
+    const text = lines.join('\n');
+    const lists = lines.filter((line) => line.includes('还没被禁')).join('\n');
+    expect(lists).not.toContain('id 105');
+    expect(text).toContain('你现在这个 劫');
+  });
+
+  it('says the lists are empty when every champion on the board is taken', async () => {
+    const lines = riftBanPickLines(select({ bans: { myTeamBans: [105, 3], theirTeamBans: [] } }), await board(), BOOK);
+    expect(lines.join('\n')).toContain('名单给不出');
+  });
+
+  it('says nothing when there is no board', () => {
+    expect(riftBanPickLines(select(), null, BOOK)).toEqual([]);
   });
 });

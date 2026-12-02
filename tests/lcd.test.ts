@@ -217,3 +217,73 @@ describe('客户端', () => {
     }
   });
 });
+
+describe('乱斗要用的两类事件（AR5）', () => {
+  it('多杀带连杀数、团灭带阵营、推塔带塔名：缺字段就不补默认值', () => {
+    const events = parseEvents({
+      Events: [
+        { EventID: 11, EventName: 'Multikill', EventTime: 252.4, KillStreak: 3 },
+        { EventID: 12, EventName: 'Ace', EventTime: 570.1, AcingTeam: 'ORDER' },
+        { EventID: 13, EventName: 'TurretKilled', EventTime: 860, TurretKilled: 'Turret_T1_C_02_A' },
+        { EventID: 14, EventName: 'Multikill', EventTime: 900 }, // 客户端没给连杀数
+      ],
+    });
+    expect(events.map((event) => event.label)).toEqual(['三杀', '团灭', '推塔', '连杀']);
+    expect(events[0].detail).toEqual({ killStreak: 3 });
+    expect(events[1].detail).toEqual({ acingTeam: 'ORDER' });
+    expect(events[2].detail).toEqual({ turret: 'Turret_T1_C_02_A' });
+    expect(events[3].detail).toBeUndefined();
+    expect(events.map((event) => event.key)).toEqual(['id:11', 'id:12', 'id:13', 'id:14']);
+  });
+
+  it('阵营记在整份事实里：事件分边要靠它，读不到就是空串', () => {
+    const facts = buildLcdFacts({
+      allGameData: { gameData: { gameTime: 60 } },
+      activePlayer: ACTIVE,
+      playerList: PLAYERS,
+      eventData: { Events: [] },
+    });
+    expect(facts.localTeam).toBe('ORDER');
+    const unknown = buildLcdFacts({ allGameData: null, activePlayer: null, playerList: null, eventData: null });
+    expect(unknown.localTeam).toBe('');
+  });
+
+  it('击杀的标签不带召唤师名：那两个人只在内存里比对', () => {
+    const events = parseEvents({
+      Events: [{ EventID: 21, EventName: 'ChampionKill', EventTime: 161, KillerName: '张三', VictimName: '李四' }],
+    });
+    expect(events).toHaveLength(1);
+    expect(events[0].label).toBe('击杀');
+    expect(events[0].label).not.toContain('张三');
+    expect(events[0].label).not.toContain('李四');
+    // 字段本身要留着——连杀与归因都要靠它，只是不进 `label` / `facts`。
+    expect(events[0].detail).toEqual({ killer: '张三', victim: '李四' });
+  });
+});
+
+describe('LcdClient.readEvents（局内每拍只读一个端点）', () => {
+  it('只打 eventdata，不碰另外三个', async () => {
+    const calls: string[] = [];
+    const client = new LcdClient({
+      get: async (path: string) => {
+        calls.push(path);
+        return { Events: [{ EventID: 7, EventName: 'Ace', EventTime: 570, AcingTeam: 'ORDER' }] };
+      },
+    });
+    const result = await client.readEvents();
+    expect(calls).toEqual(['/liveclientdata/eventdata']);
+    expect(result.ok).toBe(true);
+    if (result.ok) expect(result.events[0].label).toBe('团灭');
+  });
+
+  it('读不到时给一句原因，不抛错（V8 未通过时就是这条路）', async () => {
+    const client = new LcdClient({
+      get: async () => {
+        throw new Error('/liveclientdata/eventdata 应答 404');
+      },
+    });
+    const result = await client.readEvents();
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.reason).toContain('eventdata');
+  });
+});

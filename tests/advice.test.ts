@@ -9,6 +9,7 @@ import { parseChampSelect } from '../src/champselect.ts';
 import type { QueueKind, SessionSnapshot } from '../src/modes.ts';
 import { AramhexSource } from '../src/sources/aramhex.ts';
 import type { AugmentCatalog, AugmentInfo } from '../src/sources/augments.ts';
+import { RiftRankSource } from '../src/sources/rift-rank.ts';
 
 function snapshot(kind: QueueKind, extra: Partial<SessionSnapshot> = {}): SessionSnapshot {
   return {
@@ -32,8 +33,26 @@ const BOOK = parseChampionSummary([
   { id: 950, name: '纳亚菲利', alias: 'Naafiri', roles: ['assassin', 'fighter'] },
 ]);
 
-function aramhex(files?: { heroes?: unknown }) {
-  return new AramhexSource({
+/** 101 峡谷分路榜的离线替身：中路五行，含 T0/T1/T4 各一档。 */
+function riftRank() {
+  const details = [
+    '1_105_T0_MIDDLE_52.96_5.36_13.72_268,31,75_0_0_0',
+    '2_3_T1_MIDDLE_51.35_6.93_4.4_901,86,91_18_0_0',
+    '3_112_T1_MIDDLE_50.92_8.85_11.68_38,101,84_-1_0_1',
+    '41_54_T2_MIDDLE_48.3_6.1_6.2_1_0_0_0',
+    '44_238_T4_MIDDLE_47.3_6.1_6.1_4_2_0_0',
+  ].join('#');
+  const source = new RiftRankSource({
+    now: () => Date.UTC(2026, 10, 27, 12),
+    fetchJson: async (url: string) => {
+      if (url.includes('versionlist')) return { data: [{ name: '16.23' }] };
+      return { data: { _fieldValues: { R17960: JSON.stringify({ dtstatdate: '20261126', datadetails: details }) } } };
+    },
+  });
+  return source.load('MIDDLE', '16.23.1');
+}
+
+function aramhex(files?: { heroes?: unknown }) {  return new AramhexSource({
     fetchJson: async (url: string) => {
       if (url.endsWith('latest.json')) {
         return { patch: '16.23', path: 'patches/16.23/normal', snapshot_at: '2026-11-26T09:00:00+08:00', matches: 8_401_866 };
@@ -89,6 +108,89 @@ describe('分档', () => {
     expect(adviceKey(snapshot('ranked-solo'))).toBe('queue:420:14.23.1');
   });
 
+  it('gives Rift one push at the draft and one more on my pick turn', () => {
+    // 一选（双方都还是 0-0）：轮到我，但没有新内容可加，只推开局那一条。
+    const firstPick = parseChampSelect(
+      {
+        localPlayerCellId: 0,
+        timer: { phase: 'BAN_PICK' },
+        myTeam: [{ cellId: 0, championId: 0, assignedPosition: 'MIDDLE' }],
+        theirTeam: [],
+        actions: [[{ actorCellId: 0, championId: 0, type: 'pick', completed: false, isAllyAction: true }]],
+      },
+      BOOK,
+    );
+    expect(adviceStages(snapshot('ranked-solo'), firstPick)).toEqual(['candidates']);
+
+    // 场上已经有人锁了，又轮到我：这条才值得再推一次。
+    const locked = parseChampSelect(
+      {
+        localPlayerCellId: 0,
+        timer: { phase: 'BAN_PICK' },
+        bans: { myTeamBans: [], theirTeamBans: [] },
+        myTeam: [
+          { cellId: 0, championId: 0, assignedPosition: 'MIDDLE' },
+          { cellId: 1, championId: 54, assignedPosition: 'TOP' },
+        ],
+        theirTeam: [],
+        actions: [
+          [{ actorCellId: 1, championId: 54, type: 'pick', completed: true, isAllyAction: true }],
+          [{ actorCellId: 0, championId: 0, type: 'pick', completed: false, isAllyAction: true }],
+        ],
+      },
+      BOOK,
+    );
+    expect(adviceStages(snapshot('ranked-solo'), locked)).toEqual(['candidates', 'pick']);
+    // 不是我选（没有指向本地格位的未完成动作）：只推开局那一条。
+    const idle = parseChampSelect(
+      { localPlayerCellId: 0, timer: { phase: 'BAN_PICK' }, myTeam: [{ cellId: 0, championId: 0 }], theirTeam: [], actions: [] },
+      BOOK,
+    );
+    expect(adviceStages(snapshot('ranked-solo'), idle)).toEqual(['candidates']);
+    // 只是「想选」还没锁：仍然轮到我，仍然值得再给一次（可以改）。
+    const hover = parseChampSelect(
+      {
+        localPlayerCellId: 0,
+        timer: { phase: 'BAN_PICK' },
+        bans: { myTeamBans: [], theirTeamBans: [] },
+        myTeam: [
+          { cellId: 0, championId: 238 },
+          { cellId: 1, championId: 54 },
+        ],
+        theirTeam: [],
+        actions: [
+          [{ actorCellId: 1, championId: 54, type: 'pick', completed: true, isAllyAction: true }],
+          [{ actorCellId: 0, championId: 238, type: 'pick', completed: false, isAllyAction: true }],
+        ],
+      },
+      BOOK,
+    );
+    expect(adviceStages(snapshot('ranked-solo'), hover)).toEqual(['candidates', 'pick']);
+    // 已经锁了：再说「挑谁」已经没有意义。
+    const done = parseChampSelect(
+      {
+        localPlayerCellId: 0,
+        timer: { phase: 'FINALIZATION' },
+        myTeam: [{ cellId: 0, championId: 238 }],
+        theirTeam: [],
+        actions: [[{ actorCellId: 0, championId: 238, type: 'pick', completed: true, isAllyAction: true }]],
+      },
+      BOOK,
+    );
+    expect(done?.myChampion?.locked).toBe(true);
+    expect(adviceStages(snapshot('ranked-solo'), done)).toEqual(['candidates']);
+  });
+
+  it('does not promise an ARAM bench in the Rift message', async () => {
+    const rank = await riftRank();
+    const select = parseChampSelect(
+      { localPlayerCellId: 0, timer: { phase: 'BAN_PICK' }, myTeam: [{ cellId: 0, championId: 238 }], theirTeam: [], actions: [] },
+      BOOK,
+    )!;
+    const text = adviceEventText({ facts: snapshot('ranked-solo'), champSelect: select, book: BOOK, riftRank: rank }, 'candidates');
+    expect(text).not.toContain('「可用」名单');
+  });
+
   it('hands advice out in two stages: candidates first, then the available bench', () => {
     const bare = { localPlayerCellId: 0, timer: { phase: 'BAN_PICK' }, myTeam: [{ cellId: 0, championId: 0 }], theirTeam: [], actions: [] };
     // 刚进选人：候选和可用都还没发，推出去只会是「全员还没选」。
@@ -117,18 +219,19 @@ describe('分档', () => {
 });
 
 describe('峡谷', () => {
-  it('says there is no trustworthy source, and still lists the draft facts', async () => {
-    const select = parseChampSelect(
-      {
-        localPlayerCellId: 0,
-        timer: { phase: 'BAN_PICK' },
-        bans: { myTeamBans: [1], theirTeamBans: [54] },
-        myTeam: [{ cellId: 0, championId: 238, assignedPosition: 'MIDDLE' }],
-        theirTeam: [{ cellId: 5, championId: 157, assignedPosition: 'MIDDLE' }],
-        actions: [],
-      },
-      BOOK,
-    );
+  const select = parseChampSelect(
+    {
+      localPlayerCellId: 0,
+      timer: { phase: 'BAN_PICK' },
+      bans: { myTeamBans: [1], theirTeamBans: [54] },
+      myTeam: [{ cellId: 0, championId: 238, assignedPosition: 'MIDDLE' }],
+      theirTeam: [{ cellId: 5, championId: 157, assignedPosition: 'MIDDLE' }],
+      actions: [],
+    },
+    BOOK,
+  );
+
+  it('says the board is missing, and still lists the draft facts', async () => {
     const text = adviceLines({
       facts: snapshot('ranked-solo'),
       champSelect: select,
@@ -138,9 +241,64 @@ describe('峡谷', () => {
 
     expect(text).toContain('中单 劫');
     expect(text).toContain('禁用：己方 安妮；对方 墨菲特');
-    expect(text).toContain('没有可信的公开胜率源');
+    expect(text).toContain('101 的峡谷分路榜这一轮没取到');
     expect(text).toContain('不拿大乱斗的数据凑峡谷');
-    expect(text).not.toContain('胜率 5'); // 峡谷这一档不出现胜率数字
+    expect(text).not.toContain('胜率 5'); // 榜没取到就不出现胜率数字
+  });
+
+  it('gives the lane board and the ban/pick lists once the board is there', async () => {
+    const rank = await riftRank();
+    const text = adviceLines({
+      facts: snapshot('ranked-solo'),
+      champSelect: select,
+      book: BOOK,
+      riftRank: rank,
+    }).join('\n');
+
+    expect(text).toContain('峡谷英雄榜（中路榜，不是指令）');
+    expect(text).toContain('榜前五');
+    expect(text).toContain('你现在这个');
+    expect(text).toContain('劫');
+    expect(text).toContain('还没被禁、也还没被选的榜上最强三个');
+    expect(text).toContain('快照 20261126');
+    // 只陈列数据，不给指令。
+    for (const word of ['禁掉', '应该禁', '你必须', '建议你选']) expect(text).not.toContain(word);
+  });
+
+  it('switches to the pick view when it is my turn: lane counters plus what this side lacks', async () => {
+    const rank = await riftRank();
+    const select = parseChampSelect(
+      {
+        localPlayerCellId: 0,
+        timer: { phase: 'BAN_PICK' },
+        bans: { myTeamBans: [], theirTeamBans: [] },
+        myTeam: [
+          { cellId: 0, championId: 0, assignedPosition: 'MIDDLE' },
+          { cellId: 1, championId: 238, assignedPosition: 'TOP' },
+        ],
+        theirTeam: [{ cellId: 5, championId: 1, assignedPosition: 'MIDDLE' }],
+        actions: [
+          [{ actorCellId: 5, championId: 1, type: 'pick', completed: true, isAllyAction: false }],
+          [{ actorCellId: 0, championId: 0, type: 'pick', completed: false, isAllyAction: true }],
+        ],
+      },
+      BOOK,
+    )!;
+    const text = adviceLines({
+      facts: snapshot('ranked-solo'),
+      champSelect: select,
+      book: BOOK,
+      riftRank: rank,
+    }).join('\n');
+
+    expect(text).toContain('按现在已出的阵容');
+    // 对面中单已锁安妮，榜上第 41 的墨菲特带着「克制 1」这条字段。
+    expect(text).toContain('对面中单已锁 安妮：本路榜上标着克制它、还没被禁的 墨菲特');
+    // 己方只有刺客标签：缺口写前排，名单里是榜上还没被禁的坦克。
+    expect(text).toContain('己方还没有坦克或战士标签：榜上还没被禁的前排有 墨菲特');
+    // 选人阶段禁人已经结束，禁用率那一条不再出现。
+    expect(text).not.toContain('禁用率最高的三个');
+    for (const word of ['禁掉', '应该禁', '你必须', '建议你选']) expect(text).not.toContain(word);
   });
 });
 
