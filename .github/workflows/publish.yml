@@ -63,7 +63,28 @@ jobs:
             console.log("manifest fields look right");
           '
 
+      - name: Check the token is present and valid
+        run: |
+          if [ -z "${NODE_AUTH_TOKEN}" ]; then
+            echo "::error::NPM_TOKEN is empty. Add it under Settings -> Secrets and variables -> Actions -> Repository secrets, named exactly NPM_TOKEN."
+            exit 1
+          fi
+          if ! npm whoami --registry=https://registry.npmjs.org; then
+            echo "::error::The NPM_TOKEN was rejected (E401). Regenerate it and update the secret."
+            exit 1
+          fi
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
       - name: Publish
-        run: npm publish --access public
+        run: |
+          set +e
+          npm publish --access public
+          code=$?
+          set -e
+          if [ $code -ne 0 ]; then
+            echo "::error::npm publish failed (exit $code). E403 means the token is read-only (use a Classic token of type Automation); EOTP means it is a Publish token, which cannot be used in CI; E409 means this version is already published."
+          fi
+          exit $code
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
