@@ -79,11 +79,20 @@ jobs:
       - name: Publish
         run: |
           set +e
-          npm publish --access public
+          npm publish --access public > /tmp/npm-publish.log 2>&1
           code=$?
           set -e
+          cat /tmp/npm-publish.log
           if [ $code -ne 0 ]; then
-            echo "::error::npm publish failed (exit $code). E403 means the token is read-only (use a Classic token of type Automation); EOTP means it is a Publish token, which cannot be used in CI; E409 means this version is already published."
+            # Surface the npm error as a check annotation: the run's log download needs repo
+            # admin rights, the annotations endpoint does not.
+            node -e '
+              const fs = require("node:fs");
+              const lines = fs.readFileSync("/tmp/npm-publish.log", "utf8").trim().split(/\r?\n/).slice(-12).join("\n");
+              const esc = (s) => s.replace(/%/g, "%25").replace(/\r/g, "").replace(/\n/g, "%0A");
+              console.log("::error title=npm publish failed::" + esc(lines));
+            '
+            echo "::error::E403 means the token is read-only (use a Classic token of type Automation); EOTP means it is a Publish token, which cannot be used in CI; E409 means this version is already published."
           fi
           exit $code
         env:
