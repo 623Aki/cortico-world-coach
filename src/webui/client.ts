@@ -332,7 +332,7 @@ const bundle: WebUiClientBundle = {
           onChange: (checked) => void save({ onlineTables: checked }),
         });
         const compliance = ui.checkbox('合规模式：不显示强化胜率', {
-          title: '打开后强化胜率与由胜率算出的名次一起消失。对外分享或发布前打开。',
+          title: '默认开启：强化胜率与由胜率算出的名次一起消失。关掉只在本机自用，对外分享前再打开。',
           onChange: (checked) => void save({ hideAugmentWinRates: checked }),
         });
         const accept = ui.checkbox('自动接受对局（峡谷 / 大乱斗）', {

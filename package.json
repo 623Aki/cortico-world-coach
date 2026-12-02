@@ -2,13 +2,26 @@
   "name": "cortico-world-coach",
   "version": "0.1.0",
   "type": "module",
-  "description": "Cortico World: reads which League of Legends mode and queue is being played, from the client's own gameflow, and tells Coo what it is looking at",
-  "author": "Pal AI Lab",
+  "description": "只读接入国服 WeGame 客户端的英雄联盟与云顶之弈：赛前建议、局内事实、赛后一页、海克斯三选一，以及云顶阵容与牌库。前置条件：Windows 且 WeGame 客户端开着；仅支持国服 WeGame 版。",
+  "author": "623Aki",
   "license": "AGPL-3.0-or-later",
+  "homepage": "https://github.com/623Aki/cortico-world-coach#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/623Aki/cortico-world-coach.git"
+  },
+  "bugs": {
+    "url": "https://github.com/623Aki/cortico-world-coach/issues"
+  },
+  "os": [
+    "win32"
+  ],
   "keywords": [
     "cortico-world",
     "cortico",
     "league-of-legends",
+    "teamfight-tactics",
+    "game",
     "coach",
     "lcu"
   ],
@@ -23,18 +36,36 @@
     "kind": "world",
     "api": 6,
     "displayName": "英雄联盟-场边助手",
+    "icon": "assets/icon.svg",
     "webUiClient": "dist/webui.js",
-    "describe": "describe.json"
+    "describe": "describe.json",
+    "tags": [
+      "game",
+      "external-setup",
+      "experimental",
+      "high-cost",
+      "unofficial-api"
+    ],
+    "locales": {
+      "en": {
+        "displayName": "League of Legends - Coach",
+        "description": "Read-only access to the WeGame (CN) client for League of Legends and Teamfight Tactics: pre-game advice, in-match facts, a post-game page, ARAM Mayhem augment choices, and TFT comp and pool boards. Requires Windows with the WeGame client running; WeGame (CN) only."
+      }
+    }
   },
   "files": [
     "src",
     "dist",
+    "assets",
     "describe.json",
     "README.md",
-    "合规边界.md",
-    "LICENSING.md",
-    "集成方案.md"
+    "CHANGELOG.md",
+    "LICENSING.md"
   ],
+  "publishConfig": {
+    "registry": "https://registry.npmjs.org",
+    "access": "public"
+  },
   "scripts": {
     "build": "node scripts/build-webui.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",

@@ -1,0 +1,69 @@
+name: publish
+
+# Publishes to npm on a version tag (`v0.1.0`), which is how Coopanion's extension market
+# discovers a World: it searches the registry for `keywords:cortico-world` and installs from there.
+# GitHub is the source of truth and the place the index repo (Pal-AI-Lab/cortico-extensions)
+# points at; npm is the install channel.
+#
+# One repository secret is required: NPM_TOKEN (an npm automation token for the package owner).
+# The `vendor/` and `node_modules/` junctions used for `npm run verify` are not in the repo,
+# so this workflow does not typecheck or test — run `npm run verify` locally and only then tag.
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: https://registry.npmjs.org
+
+      - name: Check the tag matches package.json
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          node -e '
+            const pkg = require("./package.json");
+            const tag = process.env.GITHUB_REF_NAME.replace(/^v/, "");
+            if (pkg.version !== tag) {
+              console.error(`tag ${process.env.GITHUB_REF_NAME} does not match package.json ${pkg.version}`);
+              process.exit(1);
+            }
+            console.log(`publishing ${pkg.name}@${pkg.version}`);
+          '
+
+      - name: Check the market-critical fields are present
+        run: |
+          node -e '
+            const pkg = require("./package.json");
+            const bad = [];
+            const c = pkg.cortico || {};
+            if (!(pkg.keywords || []).includes("cortico-world")) bad.push("keywords must include cortico-world");
+            if (c.kind !== "world") bad.push("cortico.kind must be world");
+            if (typeof c.api !== "number") bad.push("cortico.api must be a number");
+            if (!c.describe) bad.push("cortico.describe must point at describe.json");
+            if (!c.webUiClient) bad.push("cortico.webUiClient must point at dist/webui.js");
+            for (const file of ["describe.json", c.icon, c.webUiClient].filter(Boolean)) {
+              if (!require("node:fs").existsSync(file)) bad.push(`missing ${file}`);
+            }
+            if (bad.length) {
+              console.error(bad.join("\n"));
+              process.exit(1);
+            }
+            console.log("manifest fields look right");
+          '
+
+      - name: Publish
+        run: npm publish --access public
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

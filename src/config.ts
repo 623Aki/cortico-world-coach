@@ -51,11 +51,13 @@ export interface CoachConfigSection extends WorldSection {
   /** Seconds to wait after the ready check opens before accepting (0–10). */
   autoAcceptDelaySeconds: number;
   /**
-   * Hide augment win rates and win-rate ranks.
+   * Hide augment win rates and win-rate ranks. **On by default** (2026-12-02, when this version went
+   * to the extension market).
    *
    * Riot's League Game Policy forbids displaying augment win rates in any website, application or
-   * overlay. This package is built for local, personal use; before sharing or publishing a build,
-   * turn this on so no win rate (and no ranking derived from one) leaves the machine.
+   * overlay. The package ships through a public market, so the safe posture is the default one: a
+   * fresh install shows neither the rate nor the rank derived from it. Turning it off is a local,
+   * personal-use decision.
    */
   hideAugmentWinRates: boolean;
   /**
@@ -99,7 +101,7 @@ export function coachDefaults(): CoachConfigSection {
     onlineTables: true,
     autoAccept: false,
     autoAcceptDelaySeconds: 0,
-    hideAugmentWinRates: false,
+    hideAugmentWinRates: true,
     tftShopOdds: '',
     voiceLevel: 'normal',
     voiceRift: '',

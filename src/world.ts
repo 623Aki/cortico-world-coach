@@ -3453,7 +3453,7 @@ export class CoachWorld implements World {
     lines.push(`轮询：${(this.pollPlan ?? this.pollPlanNow()).why}`);
     lines.push(this.acceptHealthLine());
     lines.push(
-      `强化胜率：${this.ctx.cfg.hideAugmentWinRates === true ? '合规模式，已隐藏（胜率与名次都不显示）' : '显示（仅本地自用；对外发布前把 worlds.coach.hideAugmentWinRates 设为 true）'}`,
+      `强化胜率：${this.ctx.cfg.hideAugmentWinRates === true ? '合规模式，已隐藏（胜率与名次都不显示；默认）' : '显示（本机自用；对外分享前把 worlds.coach.hideAugmentWinRates 设回 true）'}`,
     );
     lines.push(
       `云顶：${this.metatft ? this.metatft.status : '阵容榜关着'}；${this.tftStatic ? this.tftStatic.status : '资料表关着'}`,

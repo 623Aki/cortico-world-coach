@@ -11,6 +11,15 @@ Owner: `src/definition.ts`
 
 客户端不在这台机器上、或者读不到时，包照样能挂载，停在待机并说明原因（`coach_health` 给细节）。
 
+## 安装
+
+在 Coopanion 的「World 扩展 → 扩展市场」里搜 `英雄联盟-场边助手` 或包名 `cortico-world-coach`，
+点「添加到我的 World」，然后重启一次进程。扩展市场从 npm 装包，源码与更新日志在
+[GitHub](https://github.com/623Aki/cortico-world-coach)。
+
+前置条件：Windows、装的是 WeGame（国服）版客户端，并且客户端开着——没有客户端时包里没有任何数据来源，
+只会停在待机并说明原因。
+
 ## 0.1.0 更新（2026-12-02）
 
 首个可用版本，覆盖面按「人在玩什么」分四条线：`rift`（峡谷）、`aram`（大乱斗 / 海克斯大乱斗）、
@@ -27,6 +36,7 @@ Owner: `src/definition.ts`
 - **设置页可改的东西就是文件里那些**：档位、三条线覆盖、口吻、轮询三个数、两个数据源开关、
   合规开关与自动接受；被拒的键会被点名，不会静默丢掉。
 - **只读口径**：只有「自动接受」一个写请求，且默认关闭；本地只写账本一个文件。
+- **默认合规**：新装的实例默认隐藏强化胜率与由胜率算出的名次，自动接受保持关闭。
 
 ## 许可与 Riot 署名
 
@@ -92,7 +102,7 @@ Riot Games, and all associated properties are trademarks or registered trademark
 | `onlineTables` | `true` | 抓取公开的强化、大乱斗、云顶与 CommunityDragon 表；关掉则只读本地 |
 | `autoAccept` | `false` | 到点自动接受确认。**全包唯一的写请求**，见 `docs/合规边界.md` |
 | `autoAcceptDelaySeconds` | `0` | 接受前等待几秒（夹到 0–10） |
-| `hideAugmentWinRates` | `false` | 合规模式：隐藏强化胜率**与**由胜率得出的名次 |
+| `hideAugmentWinRates` | `true` | 合规模式：隐藏强化胜率**与**由胜率得出的名次。默认开启；关掉只在本机自用 |
 | `tftShopOdds` | 空 | 牌库计算器的商店概率表，如 `{"8":[0.18,0.25,0.32,0.22,0.03]}`；空 = 只报剩余张数 |
 | `voiceLevel` | `normal` | 说多少：`off`（只留阶段与结束）、`quiet`（只留三选一与赛果）、`normal`、`chatty`（沉默窗口减半） |
 | `voiceRift` / `voiceAram` / `voiceTft` | 空 | 按线覆盖 `voiceLevel`；空 = 跟随总档位 |

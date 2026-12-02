@@ -7,7 +7,7 @@
 | 项 | 内容 |
 |---|---|
 | 许可 | GNU Affero General Public License v3.0 **或更新版本**（`AGPL-3.0-or-later`） |
-| 权利人 | Pal AI Lab |
+| 权利人 | 623Aki |
 | 适用对象 | 本仓库 `cortico-world-coach/` 下的全部原创代码与文档（`src/`、`tests/`、`scripts/`、`dist/` 与各 `.md`） |
 | 依据 | `package.json` 的 `license` 字段 + 本文件 + [`LICENSE`](./LICENSE) 全文 |
 

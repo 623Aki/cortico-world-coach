@@ -632,7 +632,7 @@ describe('海克斯三选一', () => {
     const client = new FakeClient();
     client.session = mayhemSession();
     const host = makeHost();
-    const world = makeWorld(client, LOCKFILE, { mayhemLog: path }, fakeAugments());
+    const world = makeWorld(client, LOCKFILE, { mayhemLog: path, hideAugmentWinRates: false }, fakeAugments());
     started.push(world);
     await world.start(host);
 
@@ -798,7 +798,7 @@ describe('P1 双方英雄', () => {
 
     const client = new FakeClient();
     client.session = mayhemSession();
-    const world = makeWorld(client, LOCKFILE, { mayhemLog: path }, fakeAugments());
+    const world = makeWorld(client, LOCKFILE, { mayhemLog: path, hideAugmentWinRates: false }, fakeAugments());
     started.push(world);
     await world.start(makeHost());
 
@@ -1463,12 +1463,12 @@ describe('M6.6 合规模式', () => {
 
     const client = new FakeClient();
     client.session = mayhemSession();
-    const world = makeWorld(client, LOCKFILE, { mayhemLog: path }, fakeAugments());
+    const world = makeWorld(client, LOCKFILE, { mayhemLog: path, hideAugmentWinRates: false }, fakeAugments());
     started.push(world);
     await world.start(makeHost());
 
     expect(await toolText(world, 'coach_augments')).toContain('胜率');
-    expect(await toolText(world, 'coach_health')).toContain('仅本地自用');
+    expect(await toolText(world, 'coach_health')).toContain('本机自用');
   });
 });
 
@@ -1626,7 +1626,8 @@ describe('设置面板', () => {
     expect(state.autoAccept).toBe(true);
     expect(state.autoAcceptDelaySeconds).toBe(4);
     expect(state.autoAcceptDelayMax).toBe(10);
-    expect(state.hideAugmentWinRates).toBe(false);
+    // 2026-12-02 起默认就是合规模式（对外分发）；这条同时钉住产品默认值。
+    expect(state.hideAugmentWinRates).toBe(true);
     expect(state.mayhem).toBe(true);
     expect(state.onlineTables).toBe(true);
     // 页面需要的个性化项：档位、按线覆盖、读取频率。
